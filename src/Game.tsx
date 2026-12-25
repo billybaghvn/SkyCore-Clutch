@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent } from 'react';
 import { AudioEngine } from './audio/AudioEngine';
-import { BeatSequencer, TRACK_DURATION } from './audio/BeatSequencer';
+import { BEAT_DURATION, BeatSequencer, TRACK_DURATION } from './audio/BeatSequencer';
 import {
   generateBeatmap,
   generateProBenchmark,
   getComboMultiplier,
   type BenchmarkEvent,
 } from './engine/BeatmapGenerator';
-import { renderFrame, type DroneTrailPoint } from './engine/CanvasRenderer';
+import {
+  renderFrame,
+  type DroneTrailPoint,
+  type ResumeCountdownState,
+} from './engine/CanvasRenderer';
 import { consumeMissedNotes, evaluateParry } from './engine/ParryEngine';
 import type { GameSnapshot, HitFeedback, Judgment, Particle, PulseNote } from './engine/type';
 import {
@@ -44,6 +48,20 @@ interface LeaderboardEntry {
 
 const LEADERBOARD_KEY = 'skycore-clutch-leaderboard';
 const CALIBRATION_KEY = 'skycore-clutch-calibration';
+
+// Hold CLOCK cleanly at 60.0s while 3 - 2 - 1 GET READY (beats 0..2) is displayed.
+const COUNTDOWN_HOLD_SEC = BEAT_DURATION * 3;
+const CLUTCH_START_SEC = 45;
+const RESUME_COUNTDOWN_SEC = 1.2;
+const RESUME_LABELS = ['3', '2', '1'];
+
+function computeDisplayTimeLeft(trackTime: number): number {
+  if (trackTime <= COUNTDOWN_HOLD_SEC) return TRACK_DURATION;
+  if (trackTime >= TRACK_DURATION) return 0;
+  if (trackTime >= CLUTCH_START_SEC) return Math.max(0, TRACK_DURATION - trackTime);
+  const activeFraction = (trackTime - COUNTDOWN_HOLD_SEC) / (CLUTCH_START_SEC - COUNTDOWN_HOLD_SEC);
+  return TRACK_DURATION - activeFraction * CLUTCH_START_SEC;
+}
 
 function readLeaderboard(): LeaderboardEntry[] {
   try {
@@ -137,6 +155,16 @@ export default function Game() {
   const scoreSavedRef = useRef(false);
   const startingRef = useRef(false);
 
+  // Pause / resume timing refs (AudioContext is suspended while paused/resuming so clock never drifts).
+  const pausedTrackTimeRef = useRef(0);
+  const resumeStartTsRef = useRef<number | null>(null);
+  const resumingCommitRef = useRef(false);
+  const resultIdleTimerRef = useRef<number | null>(null);
+
+  // Cursor hide threshold (> 8px movement required to reveal during active play).
+  const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const hideAnchorPosRef = useRef<{ x: number; y: number } | null>(null);
+
   const [themeId, setThemeId] = useState<ThemeId>(readStoredTheme);
   const themeRef = useRef<ThemeId>(themeId);
   const [hud, setHud] = useState<GameSnapshot>(INITIAL_SNAPSHOT);
@@ -154,11 +182,99 @@ export default function Game() {
 
   const activeTheme = THEMES[themeId];
 
+  const clearResultIdleTimer = useCallback(() => {
+    if (resultIdleTimerRef.current !== null) {
+      window.clearTimeout(resultIdleTimerRef.current);
+      resultIdleTimerRef.current = null;
+    }
+  }, []);
+
+  const hideCursor = useCallback(() => {
+    hideAnchorPosRef.current = lastPointerPosRef.current;
+    setCursorHidden(true);
+  }, []);
+
+  const ensureIdleBgm = useCallback(async (fadeSec = 0.4) => {
+    if (stateRef.current.phase !== 'IDLE' && stateRef.current.phase !== 'RESULT') return;
+    if (startingRef.current) return;
+    const running = await audio.tryResume();
+    if (!running || startingRef.current) return;
+    if (stateRef.current.phase === 'IDLE' || stateRef.current.phase === 'RESULT') {
+      sequencer.startIdle(themeRef.current, fadeSec);
+    }
+  }, [audio, sequencer]);
+
+  // Attempt autoplay on mount and unlock IDLE ambient BGM smoothly on first user interaction.
+  useEffect(() => {
+    let unlocked = false;
+
+    const unlockIdle = (event: Event) => {
+      if (unlocked) return;
+      // If the user's very first action is launching a run, startGame handles audio directly.
+      if (
+        event instanceof KeyboardEvent &&
+        event.code === 'Space' &&
+        stateRef.current.phase === 'IDLE'
+      ) {
+        unlocked = true;
+        cleanup();
+        return;
+      }
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest('[data-start-run="true"]')
+      ) {
+        unlocked = true;
+        cleanup();
+        return;
+      }
+
+      unlocked = true;
+      cleanup();
+      void ensureIdleBgm(0.4);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointerdown', unlockIdle, true);
+      window.removeEventListener('keydown', unlockIdle, true);
+    };
+
+    window.addEventListener('pointerdown', unlockIdle, true);
+    window.addEventListener('keydown', unlockIdle, true);
+
+    void audio.tryResume().then((running) => {
+      if (running && stateRef.current.phase === 'IDLE' && !startingRef.current) {
+        unlocked = true;
+        cleanup();
+        sequencer.startIdle(themeRef.current, 0.4);
+      }
+    });
+
+    return () => {
+      cleanup();
+      clearResultIdleTimer();
+      sequencer.stopIdle(0.05);
+    };
+  }, [audio, clearResultIdleTimer, ensureIdleBgm, sequencer]);
+
   const selectTheme = useCallback((nextTheme: ThemeId) => {
     themeRef.current = nextTheme;
     setThemeId(nextTheme);
     saveStoredTheme(nextTheme);
-  }, []);
+
+    if (stateRef.current.phase === 'IDLE') {
+      void audio.tryResume().then((running) => {
+        if (!running || stateRef.current.phase !== 'IDLE') return;
+        if (sequencer.isIdleRunning()) {
+          sequencer.switchIdleTheme(nextTheme, 0.35);
+        } else {
+          sequencer.startIdle(nextTheme, 0.4);
+        }
+      });
+    } else if (stateRef.current.phase === 'RESULT' && sequencer.isIdleRunning()) {
+      sequencer.switchIdleTheme(nextTheme, 0.35);
+    }
+  }, [audio, sequencer]);
 
   useEffect(() => {
     const onFullscreenChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -220,7 +336,7 @@ export default function Game() {
 
     impactAngleRef.current = result.note.angle;
     const snapshot = stateRef.current;
-    const clutchMultiplier = result.note.hitTime >= 45 ? 3 : 1;
+    const clutchMultiplier = result.note.hitTime >= CLUTCH_START_SEC ? 3 : 1;
 
     if (result.judgment === 'MISS') {
       snapshot.combo = 0;
@@ -262,7 +378,13 @@ export default function Game() {
   const startGame = useCallback(async () => {
     if (startingRef.current) return;
     startingRef.current = true;
+    clearResultIdleTimer();
+    resumeStartTsRef.current = null;
+    resumingCommitRef.current = false;
+
     try {
+      // Smoothly fade out IDLE BGM over 150ms into gameplay.
+      sequencer.stopIdle(0.15);
       const startCtxTime = await audio.startTrack();
       audio.playStartCue(startCtxTime, themeRef.current);
       sequencer.start(startCtxTime, themeRef.current);
@@ -276,11 +398,13 @@ export default function Game() {
       droneTrailRef.current = [];
       impactAngleRef.current = 0;
       shakeRef.current = 0;
+      pausedTrackTimeRef.current = 0;
 
       stateRef.current = { ...INITIAL_SNAPSHOT, phase: 'PLAYING' };
       scoreSavedRef.current = false;
       setScoreSaved(false);
       setStorageError(null);
+      hideCursor();
       setHud({ ...stateRef.current });
     } catch (error) {
       console.error('Unable to start the audio engine.', error);
@@ -288,38 +412,154 @@ export default function Game() {
     } finally {
       startingRef.current = false;
     }
+  }, [audio, clearResultIdleTimer, hideCursor, sequencer]);
+
+  const pauseGame = useCallback(() => {
+    const phase = stateRef.current.phase;
+    if (phase !== 'PLAYING' && phase !== 'RESUMING') return;
+
+    if (phase === 'PLAYING') {
+      pausedTrackTimeRef.current = Math.max(0, audio.getTrackTime());
+      sequencer.pause();
+      void audio.suspendGameplay();
+    } else {
+      resumeStartTsRef.current = null;
+      resumingCommitRef.current = false;
+    }
+
+    stateRef.current = { ...stateRef.current, phase: 'PAUSED' };
+    setCursorHidden(false);
+    setHud({ ...stateRef.current });
   }, [audio, sequencer]);
+
+  const beginResume = useCallback(() => {
+    if (stateRef.current.phase !== 'PAUSED') return;
+    resumeStartTsRef.current = performance.now();
+    resumingCommitRef.current = false;
+    stateRef.current = { ...stateRef.current, phase: 'RESUMING' };
+    hideCursor();
+    setHud({ ...stateRef.current });
+  }, [hideCursor]);
+
+  const restartRun = useCallback(async () => {
+    if (startingRef.current) return;
+    resumeStartTsRef.current = null;
+    resumingCommitRef.current = false;
+    sequencer.stop();
+    await audio.abortGameplayAndResume();
+    await startGame();
+  }, [audio, sequencer, startGame]);
+
+  const goToMainMenu = useCallback(async () => {
+    clearResultIdleTimer();
+    resumeStartTsRef.current = null;
+    resumingCommitRef.current = false;
+    sequencer.stop();
+
+    await audio.abortGameplayAndResume();
+    notesRef.current = [];
+    benchmarkRef.current = [];
+    particlesRef.current = [];
+    feedbackRef.current = null;
+    droneTrailRef.current = [];
+    impactAngleRef.current = 0;
+    shakeRef.current = 0;
+    pausedTrackTimeRef.current = 0;
+
+    stateRef.current = { ...INITIAL_SNAPSHOT };
+    scoreSavedRef.current = false;
+    setScoreSaved(false);
+    setStorageError(null);
+    setCursorHidden(false);
+    setHud({ ...stateRef.current });
+
+    if (!sequencer.isIdleRunning()) {
+      sequencer.startIdle(themeRef.current, 0.4);
+    } else {
+      sequencer.switchIdleTheme(themeRef.current, 0.35);
+    }
+  }, [audio, clearResultIdleTimer, sequencer]);
 
   const toggleMute = useCallback(() => {
     const nextMuted = !muted;
     audio.setMuted(nextMuted);
     setMuted(nextMuted);
-  }, [audio, muted]);
+    if (!nextMuted && stateRef.current.phase === 'IDLE' && !sequencer.isIdleRunning()) {
+      void ensureIdleBgm(0.4);
+    }
+  }, [audio, ensureIdleBgm, muted, sequencer]);
+
+  // Auto-pause cleanly whenever the browser tab loses visibility during active gameplay.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (
+        document.hidden &&
+        (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING')
+      ) {
+        pauseGame();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [pauseGame]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat) return;
+      const inEditable =
+        event.target instanceof HTMLElement &&
+        Boolean(event.target.closest('input, textarea, select, [contenteditable="true"]'));
+
+      if (event.code === 'Escape' || (event.code === 'KeyP' && !inEditable)) {
+        if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
+          event.preventDefault();
+          pauseGame();
+        } else if (stateRef.current.phase === 'PAUSED') {
+          event.preventDefault();
+          beginResume();
+        }
+        return;
+      }
+
       if (
         event.code !== 'Space' ||
-        event.repeat ||
         (event.target instanceof HTMLElement && event.target.closest('button, input, textarea, select, [contenteditable="true"]'))
       ) return;
+
       event.preventDefault();
       if (stateRef.current.phase === 'PLAYING') {
-        setCursorHidden(true);
+        hideCursor();
         triggerParry();
       } else if (stateRef.current.phase === 'IDLE') {
-        setCursorHidden(true);
+        hideCursor();
         void startGame();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [startGame, triggerParry]);
+  }, [beginResume, hideCursor, pauseGame, startGame, triggerParry]);
 
   useEffect(() => {
-    const onPointerMove = () => {
-      setCursorHidden(false);
+    const onPointerMove = (event: PointerEvent) => {
+      const pos = { x: event.clientX, y: event.clientY };
+      lastPointerPosRef.current = pos;
+
+      if (stateRef.current.phase !== 'PLAYING' && stateRef.current.phase !== 'RESUMING') {
+        setCursorHidden(false);
+        return;
+      }
+
+      const anchor = hideAnchorPosRef.current;
+      if (!anchor) {
+        hideAnchorPosRef.current = pos;
+        return;
+      }
+
+      if (Math.hypot(pos.x - anchor.x, pos.y - anchor.y) > 8) {
+        setCursorHidden(false);
+      }
     };
+
     const onActivity = () => {
       if (stateRef.current.phase === 'RESULT') lastActivityRef.current = performance.now();
     };
@@ -397,9 +637,15 @@ export default function Game() {
     const loop = (ts: number) => {
       const dt = Math.min((ts - lastTs) / 1000, 0.05);
       lastTs = ts;
-      droneTrailRef.current = droneTrailRef.current
-        .map((point) => ({ ...point, life: point.life - dt }))
-        .filter((point) => point.life > 0);
+
+      const snapshot = stateRef.current;
+      const isFrozen = snapshot.phase === 'PAUSED' || snapshot.phase === 'RESUMING';
+
+      if (!isFrozen) {
+        droneTrailRef.current = droneTrailRef.current
+          .map((point) => ({ ...point, life: point.life - dt }))
+          .filter((point) => point.life > 0);
+      }
 
       const canvas = canvasRef.current;
       if (canvas) {
@@ -407,11 +653,34 @@ export default function Game() {
         const height = canvas.clientHeight;
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          const snapshot = stateRef.current;
+          let resumeCountdown: ResumeCountdownState | null = null;
+
+          if (snapshot.phase === 'RESUMING' && resumeStartTsRef.current !== null) {
+            const elapsed = (ts - resumeStartTsRef.current) / 1000;
+            if (elapsed < RESUME_COUNTDOWN_SEC) {
+              const stepDur = RESUME_COUNTDOWN_SEC / RESUME_LABELS.length;
+              const idx = Math.min(RESUME_LABELS.length - 1, Math.floor(elapsed / stepDur));
+              const localProgress = (elapsed - idx * stepDur) / stepDur;
+              resumeCountdown = { label: RESUME_LABELS[idx], progress: localProgress };
+            } else if (!resumingCommitRef.current) {
+              resumingCommitRef.current = true;
+              void audio.resumeGameplay().then(() => {
+                resumingCommitRef.current = false;
+                if (stateRef.current.phase !== 'RESUMING') return;
+                resumeStartTsRef.current = null;
+                sequencer.resume();
+                stateRef.current = { ...stateRef.current, phase: 'PLAYING' };
+                setHud({ ...stateRef.current });
+              });
+            }
+          }
+
           const trackTime = snapshot.phase === 'PLAYING'
             ? Math.max(0, audio.getTrackTime())
-            : ts / 1000;
-          const renderTime = snapshot.phase === 'PLAYING'
+            : isFrozen
+              ? pausedTrackTimeRef.current
+              : ts / 1000;
+          const renderTime = snapshot.phase === 'PLAYING' || isFrozen
             ? trackTime - calibrationRef.current / 1000
             : trackTime;
 
@@ -448,8 +717,8 @@ export default function Game() {
               }
             }
 
-            snapshot.isClutch = trackTime >= 45;
-            snapshot.timeLeft = Math.max(0, TRACK_DURATION - trackTime);
+            snapshot.isClutch = trackTime >= CLUTCH_START_SEC;
+            snapshot.timeLeft = computeDisplayTimeLeft(trackTime);
             snapshot.ghostScore = benchmarkRef.current.reduce(
               (total, event) => total + (event.hitTime <= trackTime ? event.score : 0),
               0,
@@ -458,10 +727,20 @@ export default function Game() {
               sequencer.stop();
               snapshot.phase = 'RESULT';
               snapshot.isClutch = false;
+              snapshot.timeLeft = 0;
               lastActivityRef.current = performance.now();
               notesRef.current = [];
               setCursorHidden(false);
               setHud({ ...snapshot });
+
+              // Let the resolving finale chord ring out (~2.1s) then softly fade into IDLE BGM.
+              clearResultIdleTimer();
+              resultIdleTimerRef.current = window.setTimeout(() => {
+                resultIdleTimerRef.current = null;
+                if (stateRef.current.phase === 'RESULT' || stateRef.current.phase === 'IDLE') {
+                  sequencer.startIdle(themeRef.current, 0.8);
+                }
+              }, 2150);
             } else if (ts - lastHudSync > 100) {
               lastHudSync = ts;
               setHud({ ...snapshot });
@@ -472,15 +751,20 @@ export default function Game() {
             notesRef.current = [];
             setCursorHidden(false);
             setHud({ ...stateRef.current });
+            if (!sequencer.isIdleRunning()) {
+              sequencer.startIdle(themeRef.current, 0.6);
+            }
           }
 
-          particlesRef.current = particlesRef.current.filter((particle) => {
-            particle.x += particle.vx * dt;
-            particle.y += particle.vy * dt;
-            particle.life -= dt;
-            return particle.life > 0;
-          });
-          shakeRef.current = Math.max(0, shakeRef.current - dt * 38);
+          if (!isFrozen) {
+            particlesRef.current = particlesRef.current.filter((particle) => {
+              particle.x += particle.vx * dt;
+              particle.y += particle.vy * dt;
+              particle.life -= dt;
+              return particle.life > 0;
+            });
+            shakeRef.current = Math.max(0, shakeRef.current - dt * 38);
+          }
 
           renderFrame(
             ctx,
@@ -494,11 +778,12 @@ export default function Game() {
             feedbackRef.current,
             impactAngleRef.current,
             snapshot.combo,
-            shakeRef.current,
+            isFrozen ? 0 : shakeRef.current,
             snapshot.isClutch,
-            snapshot.phase === 'PLAYING',
+            snapshot.phase === 'PLAYING' || isFrozen,
             THEMES[themeRef.current],
-            snapshot.phase === 'RESULT',
+            snapshot.phase === 'RESULT' || snapshot.phase === 'PAUSED',
+            resumeCountdown,
           );
         }
       }
@@ -511,7 +796,7 @@ export default function Game() {
       cancelAnimationFrame(rafRef.current);
       sequencer.stop();
     };
-  }, [audio, sequencer, spawnParticles]);
+  }, [audio, clearResultIdleTimer, sequencer, spawnParticles]);
 
   const progressMaximum = Math.max(proTargetScore, hud.score, 1);
   const playerProgress = Math.min(hud.score / progressMaximum, 1);
@@ -531,13 +816,18 @@ export default function Game() {
   const avgTimingLabel = avgTimingMs === null ? '--' : `${avgTimingMs > 0 ? '+' : ''}${avgTimingMs}ms`;
 
   const otherThemeId: ThemeId = themeId === 'overdrive' ? 'winter' : 'overdrive';
+  const showActiveHud = hud.phase === 'PLAYING' || hud.phase === 'PAUSED' || hud.phase === 'RESUMING';
+  const shouldHideCursor = cursorHidden && (hud.phase === 'PLAYING' || hud.phase === 'RESUMING');
 
   return (
     <main
-      className={`game-shell theme-${themeId}${cursorHidden && hud.phase === 'PLAYING' ? ' cursor-hidden' : ''}`}
+      className={`game-shell game-root theme-${themeId}${shouldHideCursor ? ' hide-cursor' : ''}`}
       style={activeTheme.cssVars as CSSProperties}
       onPointerDown={(event) => {
-        if (!(event.target instanceof HTMLElement && event.target.closest('.top-controls')) && stateRef.current.phase === 'PLAYING') {
+        if (
+          !(event.target instanceof HTMLElement && event.target.closest('.top-controls, .pause-overlay')) &&
+          stateRef.current.phase === 'PLAYING'
+        ) {
           triggerParry();
         }
       }}
@@ -546,6 +836,18 @@ export default function Game() {
       <div className="broadcast-texture" aria-hidden="true" />
 
       <div className="top-controls" onPointerDown={(event) => event.stopPropagation()}>
+        {showActiveHud && (
+          <button
+            className="tactical-btn pause-button"
+            type="button"
+            aria-label={hud.phase === 'PAUSED' ? 'Resume game' : 'Pause game'}
+            aria-pressed={hud.phase === 'PAUSED'}
+            title={hud.phase === 'PAUSED' ? 'Resume (Esc / P)' : 'Pause (Esc / P)'}
+            onClick={() => (hud.phase === 'PAUSED' ? beginResume() : pauseGame())}
+          >
+            <span aria-hidden="true">{hud.phase === 'PAUSED' ? '▶' : '❚❚'}</span>
+          </button>
+        )}
         {fullscreenSupported && (
           <button
             className="tactical-btn fullscreen-button"
@@ -570,7 +872,7 @@ export default function Game() {
         </button>
       </div>
 
-      {hud.phase === 'PLAYING' && (
+      {showActiveHud && (
         <header className="playing-topbar">
           <div className="hud-module game-hud" aria-live="polite">
             <div className="hud-stat">
@@ -624,6 +926,62 @@ export default function Game() {
         </header>
       )}
 
+      {hud.phase === 'PAUSED' && (
+        <section
+          className="pause-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pause-heading"
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <div className="pause-card">
+            <p className="pause-eyebrow">{activeTheme.name} · {activeTheme.editionTag}</p>
+            <h2 id="pause-heading">RUN <span>PAUSED</span></h2>
+
+            <div className="pause-telemetry">
+              <div>
+                <span>SCORE</span>
+                <strong>{hud.score.toLocaleString()}</strong>
+              </div>
+              <div>
+                <span>TIME LEFT</span>
+                <strong>{hud.timeLeft.toFixed(1)}s</strong>
+              </div>
+              <div>
+                <span>COMBO</span>
+                <strong>{hud.combo}×</strong>
+              </div>
+            </div>
+
+            <div className="pause-actions">
+              <button
+                className="primary-button pause-resume-btn"
+                type="button"
+                onClick={beginResume}
+              >
+                RESUME <span>ESC / P</span>
+              </button>
+              <div className="pause-secondary-row">
+                <button
+                  className="tactical-btn secondary-button"
+                  type="button"
+                  onClick={() => void restartRun()}
+                >
+                  RESTART ↻
+                </button>
+                <button
+                  className="tactical-btn secondary-button"
+                  type="button"
+                  onClick={() => void goToMainMenu()}
+                >
+                  MAIN MENU
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {hud.phase === 'IDLE' && (
         <section className="title-screen">
           <div className="broadcast-header">
@@ -662,9 +1020,9 @@ export default function Game() {
                     <span className="mode-option-top">
                       <span className="mode-option-name">{option.name}</span>
                       <span className="mode-option-swatches" aria-hidden="true">
-                        <span className="mode-swatch" style={{ background: option.canvas.accentNormal }} />
-                        <span className="mode-swatch" style={{ background: option.canvas.accentClutch }} />
-                        <span className="mode-swatch" style={{ background: option.canvas.clutchSecondary }} />
+                        {option.swatches.map((swatchColor) => (
+                          <span key={swatchColor} className="mode-swatch" style={{ background: swatchColor }} />
+                        ))}
                       </span>
                     </span>
                     <span className="mode-option-sub">{option.editionTag}</span>
@@ -673,12 +1031,17 @@ export default function Game() {
               })}
             </div>
 
-            <button className="primary-button" type="button" onClick={() => void startGame()}>
+            <button
+              className="primary-button"
+              type="button"
+              data-start-run="true"
+              onClick={() => void startGame()}
+            >
               START RUN <span>60 SEC</span>
             </button>
 
             <div className="controls-strip">
-              <p className="controls-hint">PRESS <kbd>SPACE</kbd> OR TAP ANYWHERE TO PARRY</p>
+              <p className="controls-hint">PRESS <kbd>SPACE</kbd> OR TAP ANYWHERE TO PARRY · <kbd>ESC</kbd> TO PAUSE</p>
               <p className="music-hint">{activeTheme.musicHint}</p>
             </div>
             {storageError && <p className="storage-error" role="alert">{storageError}</p>}
@@ -799,17 +1162,31 @@ export default function Game() {
                   <p className="score-saved">SCORE SAVED · RETURNING AFTER 15S IDLE</p>
                 )}
 
-                <div className="result-cta-row">
-                  <button className="primary-button" type="button" onClick={() => void startGame()}>
+                <div className="result-cta-stack">
+                  <button
+                    className="primary-button"
+                    type="button"
+                    data-start-run="true"
+                    onClick={() => void startGame()}
+                  >
                     PLAY AGAIN <span>↻</span>
                   </button>
-                  <button
-                    className="tactical-btn secondary-button"
-                    type="button"
-                    onClick={() => selectTheme(otherThemeId)}
-                  >
-                    TRY {THEMES[otherThemeId].shortName}
-                  </button>
+                  <div className="result-secondary-row">
+                    <button
+                      className="tactical-btn secondary-button"
+                      type="button"
+                      onClick={() => void goToMainMenu()}
+                    >
+                      MAIN MENU
+                    </button>
+                    <button
+                      className="tactical-btn secondary-button"
+                      type="button"
+                      onClick={() => selectTheme(otherThemeId)}
+                    >
+                      TRY {THEMES[otherThemeId].shortName}
+                    </button>
+                  </div>
                 </div>
                 {storageError && <p className="storage-error" role="alert">{storageError}</p>}
               </div>

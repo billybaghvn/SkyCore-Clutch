@@ -9,6 +9,11 @@ export interface DroneTrailPoint {
   life: number;
 }
 
+export interface ResumeCountdownState {
+  label: string;
+  progress: number;
+}
+
 function angleToLaneIndex(angle: number): number {
   const normalized = ((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
   return Math.round(normalized / (Math.PI / 2)) % 4;
@@ -80,6 +85,7 @@ export function renderFrame(
   showNotes: boolean,
   theme: ThemeConfig,
   dimBackdrop = false,
+  resumeCountdown: ResumeCountdownState | null = null,
 ): void {
   const palette = theme.canvas;
   const isWinter = theme.id === 'winter';
@@ -145,27 +151,47 @@ export function renderFrame(
   ctx.fillStyle = halo;
   ctx.fillRect(0, 0, width, height);
 
-  // Ambient atmosphere: booth starfield (Overdrive) or gentle drifting snowflakes (Winter).
+  // Ambient atmosphere: booth starfield (Overdrive) or 3-depth-layer snowflakes (Winter).
   if (palette.ambientStyle === 'snowflakes') {
-    for (let i = 0; i < 68; i++) {
+    for (let i = 0; i < 84; i++) {
+      const layer = i % 3; // 0 = far soft flakes, 1 = mid crystals, 2 = near larger crystals
       const seed = i * 137.5 + 19.3;
-      const fallSpeed = 14 + (i % 6) * 5;
-      const sway = Math.sin(trackTime * (0.65 + (i % 4) * 0.22) + seed) * (12 + (i % 5) * 4);
+      const fallSpeed = layer === 0 ? 12 + (i % 4) * 3 : layer === 1 ? 21 + (i % 5) * 4 : 30 + (i % 4) * 5;
+      const swayAmp = layer === 0 ? 10 : layer === 1 ? 18 : 26;
+      const swayFreq = 0.55 + layer * 0.22 + (i % 4) * 0.1;
+      const sway = Math.sin(trackTime * swayFreq + seed) * swayAmp;
       const baseX = ((Math.sin(seed) * 0.5 + 0.5) * width + sway + width) % width;
-      const y = ((i * 79.3 + trackTime * fallSpeed) % (height + 32)) - 16;
-      const alpha = 0.22 + (Math.sin(trackTime * 1.6 + i) + 1) * 0.2;
+      const y = ((i * 73.7 + trackTime * fallSpeed) % (height + 40)) - 20;
+
+      // Soft opacity 0.25–0.65, gently softened right over the active lane cross so readability stays crisp.
+      const distToCenter = Math.hypot(baseX - cx, y - cy);
+      const laneFade = showNotes && distToCenter < spawnRadius * 0.92 ? 0.65 : 1;
+      const shimmer = (Math.sin(trackTime * 1.5 + i) + 1) * 0.5;
+      const baseAlpha = layer === 0
+        ? 0.25 + shimmer * 0.14
+        : layer === 1
+          ? 0.34 + shimmer * 0.18
+          : 0.44 + shimmer * 0.21;
+
       ctx.save();
-      ctx.globalAlpha = alpha;
-      if (i % 5 === 0) {
+      ctx.globalAlpha = Math.min(0.65, Math.max(0.25, baseAlpha)) * laneFade;
+
+      if (layer === 2) {
         ctx.translate(baseX, y);
-        ctx.rotate(trackTime * (i % 2 === 0 ? 0.35 : -0.3) + i);
-        const flakeR = 3.2 + (i % 3) * 1.4;
-        const flakeColor = isClutch && i % 10 === 0 ? palette.clutchSecondary : palette.ambientPrimary;
-        drawSnowflakeCrystal(ctx, flakeR, flakeColor, 0.9, false);
+        ctx.rotate(trackTime * (i % 2 === 0 ? 0.32 : -0.28) + i);
+        const flakeR = 5.2 + (i % 3) * 1.6;
+        const flakeColor = i % 9 === 0 ? palette.ambientSecondary : palette.ambientPrimary;
+        drawSnowflakeCrystal(ctx, flakeR, flakeColor, 1.15, true);
+      } else if (layer === 1 && i % 2 === 0) {
+        ctx.translate(baseX, y);
+        ctx.rotate(trackTime * (i % 2 === 0 ? 0.24 : -0.24) + i);
+        const flakeR = 3.6 + (i % 3) * 1.1;
+        const flakeColor = isClutch && i % 8 === 0 ? palette.clutchSecondary : palette.ambientPrimary;
+        drawSnowflakeCrystal(ctx, flakeR, flakeColor, 1.0, false);
       } else {
-        ctx.fillStyle = i % 9 === 0 ? palette.ambientSecondary : palette.ambientPrimary;
+        ctx.fillStyle = i % 11 === 0 ? palette.ambientSecondary : palette.ambientPrimary;
         ctx.beginPath();
-        ctx.arc(baseX, y, i % 7 === 0 ? 2.1 : 1.25, 0, Math.PI * 2);
+        ctx.arc(baseX, y, layer === 0 ? 1.5 + (i % 2) * 0.6 : 2.3 + (i % 2) * 0.7, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -265,16 +291,19 @@ export function renderFrame(
       ctx.restore();
     }
 
-    // Outer spawn anchor node (diamond in winter, glowing node in overdrive).
+    // Outer spawn anchor node (festive crimson-gold diamond in winter, glowing node in overdrive).
     ctx.save();
     ctx.translate(outerX, outerY);
-    ctx.fillStyle = charge > 0 ? '#ffffff' : accent;
-    ctx.shadowColor = accent;
+    ctx.fillStyle = charge > 0 ? '#ffffff' : isWinter ? '#F43F5E' : accent;
+    ctx.shadowColor = isWinter ? '#FBBF24' : accent;
     ctx.shadowBlur = 12 + charge * 10;
     if (isWinter) {
-      const s = 4.2 + charge * 2.5;
+      const s = 5.2 + charge * 2.6;
       ctx.rotate(Math.PI / 4);
       ctx.fillRect(-s / 2, -s / 2, s, s);
+      ctx.strokeStyle = '#FBBF24';
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(-s / 2 - 1.5, -s / 2 - 1.5, s + 3, s + 3);
     } else {
       ctx.beginPath();
       ctx.arc(0, 0, 3 + charge * 2.5, 0, Math.PI * 2);
@@ -284,15 +313,41 @@ export function renderFrame(
     ctx.shadowBlur = 0;
   }
 
-  // Primary Parry Ring.
+  // Primary Parry Ring (frosted ice-blue + warm gold ticks in Winter).
   ctx.beginPath();
   ctx.arc(cx, cy, parryRadius, 0, Math.PI * 2);
   ctx.strokeStyle = isClutch ? palette.parryRingClutch : palette.parryRingNormal;
-  ctx.lineWidth = (isClutch ? 4 : 3.2) + corePunch * 5;
-  ctx.shadowColor = isClutch && isWinter ? palette.clutchSecondary : accent;
+  ctx.lineWidth = (isClutch ? 4 : 3.4) + corePunch * 5;
+  ctx.shadowColor = isWinter ? (isClutch ? palette.clutchSecondary : '#BAE6FD') : accent;
   ctx.shadowBlur = 20 + kickPulse * 10;
   ctx.stroke();
   ctx.shadowBlur = 0;
+
+  // Warm gold holiday precision ticks around the frosted SkyCore Parry Ring in Winter mode.
+  if (isWinter) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const tickCount = 24;
+    for (let t = 0; t < tickCount; t++) {
+      const theta = (t / tickCount) * Math.PI * 2;
+      const isCardinal = t % 6 === 0;
+      const isMajor = t % 3 === 0;
+      const innerR = parryRadius - (isCardinal ? 7.5 : isMajor ? 5 : 3);
+      const outerR = parryRadius + (isCardinal ? 7.5 : isMajor ? 5 : 3);
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(theta) * innerR, Math.sin(theta) * innerR);
+      ctx.lineTo(Math.cos(theta) * outerR, Math.sin(theta) * outerR);
+      ctx.strokeStyle = isCardinal
+        ? '#FBBF24'
+        : isMajor
+          ? 'rgba(251, 191, 36, 0.82)'
+          : 'rgba(224, 242, 254, 0.5)';
+      ctx.lineWidth = isCardinal ? 2.6 : isMajor ? 1.8 : 1.1;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
 
   // --- Multi-Layered Kinetic SkyCore ---
   // 1) 16 radial beat-reactive equalizer bars around the core.
@@ -358,7 +413,7 @@ export function renderFrame(
   ctx.fillStyle = core;
   ctx.shadowColor = isClutch
     ? isWinter ? palette.clutchSecondary : palette.accentClutch
-    : comboGlow > 0 ? palette.comboGlow : palette.accentNormal;
+    : comboGlow > 0 ? palette.comboGlow : (isWinter ? '#BAE6FD' : palette.accentNormal);
   ctx.shadowBlur = (isClutch ? 38 : 26) + kickPulse * 14 + comboGlow * 22 + corePunch * 34;
   ctx.fill();
   ctx.strokeStyle = palette.coreRim;
@@ -372,7 +427,7 @@ export function renderFrame(
   ctx.rotate(-trackTime * (isClutch ? 1.25 : 0.48));
   const geoRadius = parryRadius * 0.42 * (1 + corePunch);
   if (isWinter) {
-    ctx.shadowColor = isClutch ? palette.clutchSecondary : '#FFFFFF';
+    ctx.shadowColor = palette.clutchSecondary;
     ctx.shadowBlur = 12;
     drawSnowflakeCrystal(
       ctx,
@@ -471,7 +526,7 @@ export function renderFrame(
   ctx.closePath();
   ctx.fillStyle = droneFill;
   ctx.fill();
-  ctx.strokeStyle = '#f8ffff';
+  ctx.strokeStyle = isWinter ? '#FDE68A' : '#f8ffff';
   ctx.lineWidth = 1.6;
   ctx.stroke();
 
@@ -484,7 +539,7 @@ export function renderFrame(
   ctx.lineWidth = 2.1;
   ctx.stroke();
 
-  // Forward parry shield arc (crystalline faceted arc in Winter, sleek curve in Overdrive).
+  // Forward parry shield arc.
   ctx.beginPath();
   ctx.arc(4, 0, 20 + shieldFlare * 5, -0.78, 0.78);
   ctx.strokeStyle = shieldFlare > 0
@@ -498,7 +553,7 @@ export function renderFrame(
   ctx.shadowBlur = 0;
   ctx.restore();
 
-  // --- Incoming Pulse Notes with Directional Comet Tails ---
+  // --- Incoming Pulse Notes / Drones with Directional Comet Tails ---
   if (showNotes) {
     const laneTravel = spawnRadius - parryRadius;
     for (const note of notes) {
@@ -521,6 +576,9 @@ export function renderFrame(
       const perpY = Math.cos(note.angle) * pulseSize * 0.72;
       const tailGrad = ctx.createLinearGradient(nx, ny, tx, ty);
       tailGrad.addColorStop(0, isClutchNote ? palette.noteTailClutch : palette.noteTailNormal);
+      if (isWinter && !isClutchNote) {
+        tailGrad.addColorStop(0.55, 'rgba(251, 191, 36, 0.36)');
+      }
       tailGrad.addColorStop(1, 'rgba(255, 85, 121, 0)');
       ctx.beginPath();
       ctx.moveTo(nx + perpX, ny + perpY);
@@ -539,7 +597,7 @@ export function renderFrame(
         ctx.stroke();
       }
 
-      // Main pulse orb.
+      // Main pulse orb / incoming drone body.
       const noteColor = isClutchNote ? palette.noteClutch : palette.noteNormal;
       ctx.beginPath();
       ctx.arc(nx, ny, pulseSize, 0, Math.PI * 2);
@@ -549,20 +607,45 @@ export function renderFrame(
       ctx.fill();
       ctx.shadowBlur = 0;
 
-      // Hot white center core.
-      ctx.beginPath();
-      ctx.arc(nx, ny, pulseSize * 0.42, 0, Math.PI * 2);
-      ctx.fillStyle = '#fff9fc';
-      ctx.fill();
+      // Festive crimson + warm gold trim on incoming Winter drones from second 0 to 60.
+      if (isWinter) {
+        ctx.beginPath();
+        ctx.arc(nx, ny, pulseSize - 0.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isClutchNote ? '#F43F5E' : '#FBBF24';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
 
-      // Contracting timing halo flashes crisp white-cyan in the strike window.
+        // Crisp inward-pointing gold chevron accent.
+        const inwardAngle = note.angle + Math.PI;
+        ctx.save();
+        ctx.translate(nx, ny);
+        ctx.rotate(inwardAngle);
+        ctx.beginPath();
+        ctx.moveTo(5.5, 0);
+        ctx.lineTo(-2.5, -5);
+        ctx.lineTo(-2.5, 5);
+        ctx.closePath();
+        ctx.fillStyle = isClutchNote ? '#FFFBEB' : '#FDE68A';
+        ctx.fill();
+        ctx.restore();
+      } else {
+        // Hot white center core (Overdrive).
+        ctx.beginPath();
+        ctx.arc(nx, ny, pulseSize * 0.42, 0, Math.PI * 2);
+        ctx.fillStyle = '#fff9fc';
+        ctx.fill();
+      }
+
+      // Contracting timing halo flashes crisp white/gold in the strike window.
       const inSweetSpot = Math.abs(timeRemaining) <= 0.055;
       const timingRadius = pulseSize + Math.max(0, 1 - progress) * 32;
       ctx.beginPath();
       ctx.arc(nx, ny, timingRadius, 0, Math.PI * 2);
       ctx.strokeStyle = inSweetSpot
         ? palette.noteSweetSpot
-        : `rgba(255, 242, 248, ${0.24 + progress * 0.56})`;
+        : isWinter
+          ? `rgba(254, 243, 199, ${0.28 + progress * 0.56})`
+          : `rgba(255, 242, 248, ${0.24 + progress * 0.56})`;
       ctx.lineWidth = inSweetSpot ? 3.2 : 2;
       if (inSweetSpot) {
         ctx.shadowColor = palette.noteSweetGlow;
@@ -698,7 +781,7 @@ export function renderFrame(
   }
 
   // Floating judgment label centered inside the SkyCore, clear of all 4 lanes.
-  if (feedback && feedbackAge >= 0 && feedbackAge < 0.62) {
+  if (feedback && feedbackAge >= 0 && feedbackAge < 0.62 && !resumeCountdown) {
     const popScale = 1 + Math.max(0, 1 - feedbackAge / 0.12) * 0.18;
     ctx.save();
     ctx.translate(cx, cy - feedbackAge * 12);
@@ -718,8 +801,37 @@ export function renderFrame(
     ctx.restore();
   }
 
-  // 128 BPM-locked 3 - 2 - 1 - GO! countdown.
-  if (showNotes && trackTime < BEAT_DURATION * 4) {
+  // Snappy 3 - 2 - 1 Resume Countdown (when unpausing mid-song).
+  if (resumeCountdown) {
+    const scale = 1 + (1 - resumeCountdown.progress) * 0.24;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = 'rgba(3, 12, 26, 0.9)';
+    ctx.font = '900 76px "JetBrains Mono", monospace';
+    ctx.strokeText(resumeCountdown.label, 0, 0);
+    ctx.fillStyle = palette.countdownGo;
+    ctx.shadowColor = palette.countdownGo;
+    ctx.shadowBlur = 28;
+    ctx.fillText(resumeCountdown.label, 0, 0);
+    ctx.restore();
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(234, 252, 255, 0.92)';
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 10;
+    ctx.font = '800 10px "JetBrains Mono", monospace';
+    ctx.letterSpacing = '0.24em';
+    ctx.fillText('RESUMING', cx, cy + 52);
+    ctx.restore();
+  } else if (showNotes && trackTime < BEAT_DURATION * 4) {
+    // 128 BPM-locked 3 - 2 - 1 - GO! start countdown.
     const clamped = Math.max(0, trackTime);
     const beatIdx = Math.min(3, Math.floor(clamped / BEAT_DURATION));
     const localFrac = (clamped - beatIdx * BEAT_DURATION) / BEAT_DURATION;
@@ -779,7 +891,7 @@ export function renderFrame(
     ctx.restore();
   }
 
-  // Dim canvas glow cleanly behind the RESULT tactical card so stats are effortlessly readable.
+  // Dim canvas glow cleanly behind the RESULT or PAUSED tactical card.
   if (dimBackdrop) {
     ctx.save();
     ctx.fillStyle = palette.resultDimOverlay;

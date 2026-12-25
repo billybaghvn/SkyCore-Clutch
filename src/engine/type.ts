@@ -1,5 +1,5 @@
 export type Judgment = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS';
-export type GamePhase = 'IDLE' | 'PLAYING' | 'RESULT';
+export type GamePhase = 'IDLE' | 'PLAYING' | 'PAUSED' | 'RESUMING' | 'RESULT';
 
 export interface PulseNote {
   id: number;
