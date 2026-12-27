@@ -21,6 +21,13 @@ function midiToHz(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
+interface HoldChain {
+  oscs: OscillatorNode[];
+  sawLevel: GainNode;
+  filter: BiquadFilterNode;
+  gain: GainNode;
+}
+
 interface GameplayBusChain {
   root: GainNode;
   bassFilter: BiquadFilterNode;
@@ -36,14 +43,25 @@ interface GameplayBusChain {
   overclockPadDuck: GainNode;
   overclockLeadFilter: BiquadFilterNode;
   overclockDelaySend: GainNode;
+  // Tracked internal nodes & gain nodes so resetGameplayBus() can break feedback loops cleanly.
+  gainNodes: GainNode[];
+  internalNodes: AudioNode[];
 }
 
 export class AudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private masterLimiter: DynamicsCompressorNode | null = null;
   private musicGain: GainNode | null = null;
+  private musicHighShelf: BiquadFilterNode | null = null;
+  private musicCompressor: DynamicsCompressorNode | null = null;
   private sfxGain: GainNode | null = null;
+  private sfxSoftener: BiquadFilterNode | null = null;
   private gameplay: GameplayBusChain | null = null;
+  private stoppingHoldChains: Set<HoldChain> = new Set();
+  // Active Overclock-only voice nodes so Pause -> IDLE/RESTART can hard-stop & disconnect every one.
+  private overclockActiveSources: Set<AudioScheduledSourceNode> = new Set();
+  private overclockActiveNodes: Set<AudioNode> = new Set();
 
   // Dual-edition IDLE BGM buses for seamless 350ms theme crossfades.
   private idleOverdriveGain: GainNode | null = null;
@@ -54,6 +72,7 @@ export class AudioEngine {
   private idleOverclockGain: GainNode | null = null;
   private idleOverclockArpFilter: BiquadFilterNode | null = null;
   private idleOverclockDelaySend: GainNode | null = null;
+  private idleInternalNodes: AudioNode[] = [];
 
   private noiseBuffer: AudioBuffer | null = null;
   private startTime = 0;
@@ -66,59 +85,7 @@ export class AudioEngine {
       if (!AudioCtx) throw new Error('Web Audio is not supported in this browser.');
 
       this.ctx = new AudioCtx();
-
-      // Safety brickwall limiter on final output prevents any summed peak from clipping.
-      const masterLimiter = this.ctx.createDynamicsCompressor();
-      masterLimiter.threshold.value = -2;
-      masterLimiter.knee.value = 4;
-      masterLimiter.ratio.value = 12;
-      masterLimiter.attack.value = 0.002;
-      masterLimiter.release.value = 0.08;
-
-      const masterGain = this.ctx.createGain();
-      masterGain.gain.value = this.muted ? 0 : MASTER_VOLUME;
-      masterGain.connect(masterLimiter);
-      masterLimiter.connect(this.ctx.destination);
-      this.masterGain = masterGain;
-
-      // Warm Master Music Chain:
-      // musicGain -> highshelf (-5 dB @ 3200 Hz) -> glue compressor (-12 dB, 4:1, 5ms/150ms) -> masterGain
-      const musicCompressor = this.ctx.createDynamicsCompressor();
-      musicCompressor.threshold.value = -12;
-      musicCompressor.knee.value = 10;
-      musicCompressor.ratio.value = 4;
-      musicCompressor.attack.value = 0.005;
-      musicCompressor.release.value = 0.15;
-      musicCompressor.connect(masterGain);
-
-      const musicHighShelf = this.ctx.createBiquadFilter();
-      musicHighShelf.type = 'highshelf';
-      musicHighShelf.frequency.value = 3200;
-      musicHighShelf.gain.value = -5.0;
-      musicHighShelf.connect(musicCompressor);
-
-      const musicGain = this.ctx.createGain();
-      musicGain.gain.value = MUSIC_BUS_GAIN;
-      musicGain.connect(musicHighShelf);
-      this.musicGain = musicGain;
-
-      // Build gameplay instrument chain (can be cleanly rebuilt on restart/menu to avoid ghost notes).
-      this.gameplay = this.createGameplayChain(this.ctx, musicGain);
-
-      // Build dedicated dual-edition IDLE BGM buses feeding into musicGain.
-      this.setupIdleBuses(this.ctx, musicGain);
-
-      // Dedicated SFX bus with gentle softening lowpass so parries stay crisp without fatigue.
-      const sfxSoftener = this.ctx.createBiquadFilter();
-      sfxSoftener.type = 'lowpass';
-      sfxSoftener.frequency.value = 4800;
-      sfxSoftener.Q.value = 0.5;
-      sfxSoftener.connect(masterGain);
-
-      const sfxGain = this.ctx.createGain();
-      sfxGain.gain.value = SFX_BUS_GAIN;
-      sfxGain.connect(sfxSoftener);
-      this.sfxGain = sfxGain;
+      this.buildAudioGraph(this.ctx, this.muted ? 0 : MASTER_VOLUME, 1.0);
 
       const noise = this.ctx.createBuffer(1, this.ctx.sampleRate, this.ctx.sampleRate);
       const noiseData = noise.getChannelData(0);
@@ -129,9 +96,67 @@ export class AudioEngine {
     return this.ctx;
   }
 
-  private createGameplayChain(ctx: AudioContext, destination: AudioNode): GameplayBusChain {
+  /** Build the complete output graph (safe to call fresh after hard-disconnecting paused state). */
+  private buildAudioGraph(
+    ctx: AudioContext,
+    initialMasterGain: number,
+    initialGameplayGain: number,
+  ): void {
+    // Safety brickwall limiter on final output prevents any summed peak from clipping.
+    const masterLimiter = ctx.createDynamicsCompressor();
+    masterLimiter.threshold.value = -2;
+    masterLimiter.knee.value = 4;
+    masterLimiter.ratio.value = 12;
+    masterLimiter.attack.value = 0.002;
+    masterLimiter.release.value = 0.08;
+    masterLimiter.connect(ctx.destination);
+    this.masterLimiter = masterLimiter;
+
+    const masterGain = ctx.createGain();
+    masterGain.gain.value = initialMasterGain;
+    masterGain.connect(masterLimiter);
+    this.masterGain = masterGain;
+
+    // Warm Master Music Chain:
+    // musicGain -> highshelf (-5 dB @ 3200 Hz) -> glue compressor (-12 dB, 4:1, 5ms/150ms) -> masterGain
+    const musicCompressor = ctx.createDynamicsCompressor();
+    musicCompressor.threshold.value = -12;
+    musicCompressor.knee.value = 10;
+    musicCompressor.ratio.value = 4;
+    musicCompressor.attack.value = 0.005;
+    musicCompressor.release.value = 0.15;
+    musicCompressor.connect(masterGain);
+    this.musicCompressor = musicCompressor;
+
+    const musicHighShelf = ctx.createBiquadFilter();
+    musicHighShelf.type = 'highshelf';
+    musicHighShelf.frequency.value = 3200;
+    musicHighShelf.gain.value = -5.0;
+    musicHighShelf.connect(musicCompressor);
+    this.musicHighShelf = musicHighShelf;
+
+    const musicGain = ctx.createGain();
+    musicGain.gain.value = MUSIC_BUS_GAIN;
+    musicGain.connect(musicHighShelf);
+    this.musicGain = musicGain;
+
+    // Build gameplay instrument chain (can be cleanly rebuilt on restart/menu to avoid ghost notes).
+    this.gameplay = this.createGameplayChain(ctx, musicGain, initialGameplayGain);
+
+    // Build dedicated dual-edition IDLE BGM buses feeding into musicGain.
+    this.setupIdleBuses(ctx, musicGain);
+
+    // Dedicated SFX bus with gentle softening lowpass so parries stay crisp without fatigue.
+    this.createSfxChain(ctx, masterGain);
+  }
+
+  private createGameplayChain(
+    ctx: AudioContext,
+    destination: AudioNode,
+    initialGain = 1.0,
+  ): GameplayBusChain {
     const root = ctx.createGain();
-    root.gain.value = 1.0;
+    root.gain.value = initialGain;
     root.connect(destination);
 
     // Subtle damped stereo ping-pong delay for arp, winter bells, and pads.
@@ -327,7 +352,70 @@ export class AudioEngine {
       overclockPadDuck,
       overclockLeadFilter,
       overclockDelaySend,
+      gainNodes: [
+        root,
+        delaySend,
+        fbL,
+        fbR,
+        ambienceReturn,
+        overclockDelaySend,
+        ocFbL,
+        ocFbR,
+        ocReturn,
+        overclockSubBus,
+        overclockPadDuck,
+      ],
+      internalNodes: [
+        root,
+        delaySend,
+        delayL,
+        delayR,
+        dampL,
+        dampR,
+        fbL,
+        fbR,
+        stereoMerger,
+        ambienceReturn,
+        bassHighpass,
+        bassFilter,
+        arpFilter,
+        leadFilter,
+        bellFilter,
+        padFilter,
+        overclockDelaySend,
+        ocDelayL,
+        ocDelayR,
+        ocDampL,
+        ocDampR,
+        ocFbL,
+        ocFbR,
+        ocMerger,
+        ocReturn,
+        ocSubHp,
+        ocSubLp,
+        overclockSubBus,
+        ocReeseHp,
+        overclockReeseFilter,
+        overclockPadDuck,
+        overclockPadFilter,
+        ocLeadHp,
+        overclockLeadFilter,
+      ],
     };
+  }
+
+  private createSfxChain(ctx: AudioContext, destination: AudioNode): void {
+    const sfxSoftener = ctx.createBiquadFilter();
+    sfxSoftener.type = 'lowpass';
+    sfxSoftener.frequency.value = 4800;
+    sfxSoftener.Q.value = 0.5;
+    sfxSoftener.connect(destination);
+
+    const sfxGain = ctx.createGain();
+    sfxGain.gain.value = SFX_BUS_GAIN;
+    sfxGain.connect(sfxSoftener);
+    this.sfxSoftener = sfxSoftener;
+    this.sfxGain = sfxGain;
   }
 
   private setupIdleBuses(ctx: AudioContext, destination: AudioNode): void {
@@ -485,22 +573,211 @@ export class AudioEngine {
     this.idleOverclockGain = idleOverclockGain;
     this.idleOverclockArpFilter = idleOverclockArpFilter;
     this.idleOverclockDelaySend = ocDelaySend;
+
+    this.idleInternalNodes = [
+      idleOverdriveGain,
+      idleOverdriveTone,
+      idleOverdriveArpFilter,
+      odDelaySend,
+      odDelayL,
+      odDelayR,
+      odDampL,
+      odDampR,
+      odFbL,
+      odFbR,
+      odMerger,
+      odReturn,
+      idleWinterGain,
+      idleWinterTone,
+      wDelaySend,
+      wDelayL,
+      wDelayR,
+      wDampL,
+      wDampR,
+      wFbL,
+      wFbR,
+      wMerger,
+      wReturn,
+      idleOverclockGain,
+      idleOverclockTone,
+      idleOverclockArpFilter,
+      ocDelaySend,
+      ocDelayL,
+      ocDelayR,
+      ocDampL,
+      ocDampR,
+      ocFbL,
+      ocFbR,
+      ocMerger,
+      ocReturn,
+    ];
   }
 
-  /** Cleanly detaches any in-flight gameplay notes/delay tails and installs a fresh gameplay bus. */
-  public resetGameplayBus(): void {
-    if (!this.ctx || !this.musicGain) return;
-    if (this.gameplay) {
-      const oldRoot = this.gameplay.root;
+  private trackOverclockVoice(sources: AudioScheduledSourceNode[], nodes: AudioNode[]): void {
+    for (const source of sources) this.overclockActiveSources.add(source);
+    for (const node of nodes) this.overclockActiveNodes.add(node);
+    const anchor = sources[sources.length - 1];
+    if (!anchor) return;
+    anchor.onended = () => {
+      for (const source of sources) {
+        source.onended = null;
+        this.overclockActiveSources.delete(source);
+        try {
+          source.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+      for (const node of nodes) {
+        this.overclockActiveNodes.delete(node);
+        try {
+          node.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+    };
+  }
+
+  private stopAllOverclockVoices(now: number): void {
+    for (const source of this.overclockActiveSources) {
+      source.onended = null;
       try {
-        oldRoot.gain.cancelScheduledValues(this.ctx.currentTime);
-        oldRoot.gain.setValueAtTime(0, this.ctx.currentTime);
-        oldRoot.disconnect();
+        source.stop(now);
+      } catch {
+        // Already stopped or never started
+      }
+      try {
+        source.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }
+    this.overclockActiveSources.clear();
+    for (const node of this.overclockActiveNodes) {
+      try {
+        node.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }
+    this.overclockActiveNodes.clear();
+  }
+
+  /** Disconnects the active gameplay bus and all internal FX nodes without creating a replacement. */
+  private teardownGameplayBus(now: number): void {
+    this.stopAllOverclockVoices(now);
+    if (!this.gameplay) return;
+    const oldChain = this.gameplay;
+    this.gameplay = null;
+
+    // Sever root from musicGain first so zero samples/tails can escape during teardown.
+    try {
+      oldChain.root.disconnect();
+    } catch {
+      // Ignore already-disconnected node
+    }
+    for (const gainNode of oldChain.gainNodes) {
+      try {
+        gainNode.gain.cancelScheduledValues(now);
+        gainNode.gain.setValueAtTime(0, now);
+      } catch {
+        // Ignore invalid/closed param state
+      }
+    }
+    for (const filter of [
+      oldChain.bassFilter,
+      oldChain.arpFilter,
+      oldChain.leadFilter,
+      oldChain.bellFilter,
+      oldChain.padFilter,
+      oldChain.overclockReeseFilter,
+      oldChain.overclockPadFilter,
+      oldChain.overclockLeadFilter,
+    ]) {
+      try {
+        filter.frequency.cancelScheduledValues(now);
+      } catch {
+        // Ignore invalid/closed param state
+      }
+    }
+    for (const node of oldChain.internalNodes) {
+      try {
+        node.disconnect();
       } catch {
         // Ignore already-disconnected node
       }
     }
-    this.gameplay = this.createGameplayChain(this.ctx, this.musicGain);
+  }
+
+  /** Cleanly detaches any in-flight gameplay notes/delay tails and installs a fresh gameplay bus. */
+  public resetGameplayBus(initialGain = 1.0): void {
+    if (!this.ctx || !this.musicGain) return;
+    this.teardownGameplayBus(this.ctx.currentTime);
+    this.gameplay = this.createGameplayChain(this.ctx, this.musicGain, initialGain);
+  }
+
+  /** Physically disconnects every bus, FX loop, and DynamicsCompressor so no frozen buffer can flush. */
+  private teardownAllBuses(now: number): void {
+    this.stopHoldChargeImmediate(true);
+    this.teardownGameplayBus(now);
+
+    for (const node of [
+      this.sfxGain,
+      this.sfxSoftener,
+      this.musicGain,
+      this.musicHighShelf,
+      this.musicCompressor,
+      this.masterGain,
+      this.masterLimiter,
+    ]) {
+      if (!node) continue;
+      if (node instanceof GainNode) {
+        try {
+          node.gain.cancelScheduledValues(now);
+          node.gain.setValueAtTime(0, now);
+        } catch {
+          // Ignore invalid/closed param state
+        }
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore already-disconnected node
+      }
+    }
+    this.sfxGain = null;
+    this.sfxSoftener = null;
+    this.musicGain = null;
+    this.musicHighShelf = null;
+    this.musicCompressor = null;
+    this.masterGain = null;
+    this.masterLimiter = null;
+
+    for (const node of this.idleInternalNodes) {
+      if (node instanceof GainNode) {
+        try {
+          node.gain.cancelScheduledValues(now);
+          node.gain.setValueAtTime(0, now);
+        } catch {
+          // Ignore invalid/closed param state
+        }
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore already-disconnected node
+      }
+    }
+    this.idleInternalNodes = [];
+    this.idleOverdriveGain = null;
+    this.idleOverdriveArpFilter = null;
+    this.idleOverdriveDelaySend = null;
+    this.idleWinterGain = null;
+    this.idleWinterDelaySend = null;
+    this.idleOverclockGain = null;
+    this.idleOverclockArpFilter = null;
+    this.idleOverclockDelaySend = null;
   }
 
   /** Smoothly fades out the active gameplay bus so resolving finale tails melt cleanly into IDLE BGM. */
@@ -572,23 +849,43 @@ export class AudioEngine {
   /** Resume AudioContext clock from the exact suspended millisecond with mute state synced. */
   public async resumeGameplay(): Promise<void> {
     if (!this.ctx) return;
+    this.flushStoppingHoldChains();
     if (this.ctx.state === 'suspended') {
       await this.ctx.resume();
     }
     this.syncMasterMuteImmediate();
   }
 
-  /** Cleanly stops paused/active gameplay audio and ensures AudioContext is running for menu/restart. */
+  /** Cleanly stops paused/active gameplay audio before resuming AudioContext for lobby/restart. */
   public async abortGameplayAndResume(): Promise<void> {
     const ctx = this.init();
-    this.resetGameplayBus();
-    if (ctx.state === 'suspended') {
+    const wasSuspended = ctx.state === 'suspended';
+    const now = ctx.currentTime;
+
+    // 1) Hard-disconnect the entire graph (gameplayBus, Overclock voices, holdChain, delay loops,
+    //    idle buses, sfxGain, musicCompressor, and masterLimiter) BEFORE ctx.resume() so NO frozen
+    //    compressor lookahead buffer or residual sample can ever discharge into ctx.destination.
+    this.teardownAllBuses(now);
+
+    // 2) Reinstall a brand-new clean graph with masterGain = 0 and gameplayBus = 0 (silent).
+    this.buildAudioGraph(ctx, 0, 0);
+
+    // 3) Wake AudioContext silently, then fade masterGain smoothly back in over ~35ms once running.
+    if (wasSuspended) {
       await ctx.resume();
     }
-    this.syncMasterMuteImmediate();
+    if (this.masterGain) {
+      const wakeNow = ctx.currentTime;
+      const target = this.muted ? 0 : MASTER_VOLUME;
+      this.masterGain.gain.cancelScheduledValues(wakeNow);
+      this.masterGain.gain.setValueAtTime(0, wakeNow);
+      if (target > 0) {
+        this.masterGain.gain.linearRampToValueAtTime(target, wakeNow + 0.035);
+      }
+    }
   }
 
-  /** Smoothly crossfade IDLE BGM buses (300-400ms on theme switch, 400ms fade-in, 150ms fade-out). */
+  /** Smoothly crossfade IDLE BGM buses (300-400ms on theme switch, 40-80ms on lobby wake, 150ms fade-out). */
   public setIdleMix(activeTheme: ThemeId | null, fadeSec = 0.35): void {
     if (!this.ctx || !this.idleOverdriveGain || !this.idleWinterGain || !this.idleOverclockGain) return;
     const now = this.ctx.currentTime;
@@ -597,20 +894,23 @@ export class AudioEngine {
     const wTarget = activeTheme === 'winter' ? IDLE_BUS_TARGET_GAIN : 0;
     const ocTarget = activeTheme === 'overclock' ? IDLE_BUS_TARGET_GAIN : 0;
 
-    const odParam = this.idleOverdriveGain.gain;
-    odParam.cancelScheduledValues(now);
-    odParam.setValueAtTime(odParam.value, now);
-    odParam.linearRampToValueAtTime(odTarget, now + dur);
-
-    const wParam = this.idleWinterGain.gain;
-    wParam.cancelScheduledValues(now);
-    wParam.setValueAtTime(wParam.value, now);
-    wParam.linearRampToValueAtTime(wTarget, now + dur);
-
-    const ocParam = this.idleOverclockGain.gain;
-    ocParam.cancelScheduledValues(now);
-    ocParam.setValueAtTime(ocParam.value, now);
-    ocParam.linearRampToValueAtTime(ocTarget, now + dur);
+    const pairs: Array<[GainNode, number]> = [
+      [this.idleOverdriveGain, odTarget],
+      [this.idleWinterGain, wTarget],
+      [this.idleOverclockGain, ocTarget],
+    ];
+    const isRunning = this.ctx.state === 'running';
+    for (const [node, target] of pairs) {
+      const param = node.gain;
+      param.cancelScheduledValues(now);
+      if (!isRunning) {
+        param.setValueAtTime(0, now);
+        continue;
+      }
+      const startVal = param.value <= 0.0001 ? 0 : param.value;
+      param.setValueAtTime(startVal, now);
+      param.linearRampToValueAtTime(target, now + dur);
+    }
   }
 
   public async startTrack(): Promise<number> {
@@ -1135,6 +1435,7 @@ export class AudioEngine {
 
     osc.connect(gain);
     gain.connect(this.gameplay.root);
+    this.trackOverclockVoice([osc], [gain]);
     osc.start(when);
     osc.stop(when + 0.175);
 
@@ -1149,6 +1450,7 @@ export class AudioEngine {
     beaterGain.gain.exponentialRampToValueAtTime(0.001, when + 0.04);
     beater.connect(beaterGain);
     beaterGain.connect(this.gameplay.root);
+    this.trackOverclockVoice([beater], [beaterGain]);
     beater.start(when);
     beater.stop(when + 0.048);
 
@@ -1179,6 +1481,7 @@ export class AudioEngine {
     noise.connect(bp);
     bp.connect(nGain);
     nGain.connect(this.gameplay.root);
+    this.trackOverclockVoice([noise], [bp, nGain]);
     noise.start(when);
     noise.stop(when + dur + 0.012);
 
@@ -1197,6 +1500,7 @@ export class AudioEngine {
       snap.connect(snapBp);
       snapBp.connect(sGain);
       sGain.connect(this.gameplay.root);
+      this.trackOverclockVoice([snap], [snapBp, sGain]);
       snap.start(when);
       snap.stop(when + 0.075);
     }
@@ -1212,6 +1516,7 @@ export class AudioEngine {
     bGain.gain.exponentialRampToValueAtTime(0.0008, when + (ghost ? 0.048 : 0.088));
     body.connect(bGain);
     bGain.connect(this.gameplay.root);
+    this.trackOverclockVoice([body], [bGain]);
     body.start(when);
     body.stop(when + 0.095);
 
@@ -1246,6 +1551,7 @@ export class AudioEngine {
     hp.connect(bp);
     bp.connect(gain);
     gain.connect(this.gameplay.root);
+    this.trackOverclockVoice([src], [hp, bp, gain]);
     src.start(when);
     src.stop(when + dur + 0.01);
   }
@@ -1288,6 +1594,7 @@ export class AudioEngine {
     tri.connect(triTrim);
     triTrim.connect(gain);
     gain.connect(this.gameplay.overclockSubBus);
+    this.trackOverclockVoice([sine, tri], [triTrim, gain]);
 
     sine.start(when);
     tri.start(when);
@@ -1341,6 +1648,7 @@ export class AudioEngine {
     sawGain.connect(gain);
     warmTri.connect(gain);
     gain.connect(this.gameplay.overclockReeseFilter);
+    this.trackOverclockVoice([oscA, oscB, warmTri], [sawGain, gain]);
 
     oscA.start(when);
     oscB.start(when);
@@ -1378,6 +1686,7 @@ export class AudioEngine {
       saw.connect(sawTrim);
       sawTrim.connect(gain);
       gain.connect(this.gameplay.overclockPadFilter);
+      this.trackOverclockVoice([tri, saw], [sawTrim, gain]);
 
       tri.start(when);
       saw.start(when);
@@ -1417,6 +1726,7 @@ export class AudioEngine {
     voiceFilter.connect(gain);
     gain.connect(this.gameplay.root);
     gain.connect(this.gameplay.overclockDelaySend);
+    this.trackOverclockVoice([body, shimmer], [shimmerTrim, voiceFilter, gain]);
 
     body.start(when);
     shimmer.start(when);
@@ -1447,6 +1757,7 @@ export class AudioEngine {
     osc.connect(lp);
     lp.connect(gain);
     gain.connect(this.gameplay.root);
+    this.trackOverclockVoice([osc], [lp, gain]);
     osc.start(when);
     osc.stop(when + 0.12);
 
@@ -1464,6 +1775,7 @@ export class AudioEngine {
       rim.connect(bp);
       bp.connect(rGain);
       rGain.connect(this.gameplay.root);
+      this.trackOverclockVoice([rim], [bp, rGain]);
       rim.start(when);
       rim.stop(when + 0.04);
     }
@@ -1533,6 +1845,10 @@ export class AudioEngine {
     sawTrim.connect(voiceFilter);
     voiceFilter.connect(gain);
     gain.connect(this.gameplay.overclockLeadFilter);
+    this.trackOverclockVoice(
+      [triA, triB, subTone, warmSaw],
+      [triGain, subTrim, sawTrim, voiceFilter, gain],
+    );
 
     triA.start(when);
     triB.start(when);
@@ -1565,6 +1881,7 @@ export class AudioEngine {
     src.connect(bp);
     bp.connect(gain);
     gain.connect(this.gameplay.root);
+    this.trackOverclockVoice([src], [bp, gain]);
     src.start(when);
     src.stop(when + duration + 0.02);
 
@@ -1587,6 +1904,7 @@ export class AudioEngine {
       rFilter.connect(rGain);
       rGain.connect(this.gameplay.overclockDelaySend);
       rGain.connect(this.gameplay.root);
+      this.trackOverclockVoice([riser], [rFilter, rGain]);
       riser.start(when);
       riser.stop(when + duration + 0.02);
     }
@@ -1607,6 +1925,7 @@ export class AudioEngine {
     boomGain.gain.exponentialRampToValueAtTime(0.001, when + 0.58);
     boom.connect(boomGain);
     boomGain.connect(this.gameplay.overclockSubBus);
+    this.trackOverclockVoice([boom], [boomGain]);
     boom.start(when);
     boom.stop(when + 0.6);
 
@@ -1621,6 +1940,7 @@ export class AudioEngine {
     punchGain.gain.exponentialRampToValueAtTime(0.001, when + 0.16);
     punch.connect(punchGain);
     punchGain.connect(this.gameplay.root);
+    this.trackOverclockVoice([punch], [punchGain]);
     punch.start(when);
     punch.stop(when + 0.18);
 
@@ -1647,6 +1967,7 @@ export class AudioEngine {
       hp.connect(lp);
       lp.connect(cGain);
       cGain.connect(this.gameplay.root);
+      this.trackOverclockVoice([crash], [hp, lp, cGain]);
       crash.start(when);
       crash.stop(when + 1.65);
     }
@@ -1661,6 +1982,7 @@ export class AudioEngine {
       pGain.gain.exponentialRampToValueAtTime(0.0008, when + 0.32);
       ping.connect(pGain);
       pGain.connect(this.gameplay.root);
+      this.trackOverclockVoice([ping], [pGain]);
       ping.start(when);
       ping.stop(when + 0.34);
     }
@@ -1914,6 +2236,7 @@ export class AudioEngine {
         hp.connect(lp);
         lp.connect(wGain);
         wGain.connect(this.gameplay.root);
+        this.trackOverclockVoice([tailWash], [hp, lp, wGain]);
         tailWash.start(when);
         tailWash.stop(when + 1.75);
       }
@@ -1945,6 +2268,7 @@ export class AudioEngine {
         filter.connect(gain);
         gain.connect(this.gameplay.root);
         gain.connect(this.gameplay.overclockDelaySend);
+        this.trackOverclockVoice([oscA, oscB], [filter, gain]);
 
         oscA.start(when);
         oscB.start(when);
@@ -2339,12 +2663,53 @@ export class AudioEngine {
   // Everything routes through sfxGain (-> master), so SFX level and mute are respected.
   // ---------------------------------------------------------------------------
 
-  private holdChain: {
-    oscs: OscillatorNode[];
-    sawLevel: GainNode;
-    filter: BiquadFilterNode;
-    gain: GainNode;
-  } | null = null;
+  private holdChain: HoldChain | null = null;
+
+  private disconnectHoldChain(chain: HoldChain): void {
+    this.stoppingHoldChains.delete(chain);
+    for (const osc of chain.oscs) {
+      osc.onended = null;
+      try {
+        osc.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }
+    for (const node of [chain.sawLevel, chain.filter, chain.gain]) {
+      try {
+        node.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }
+  }
+
+  private forceKillHoldChain(chain: HoldChain, now: number): void {
+    try {
+      const param = chain.gain.gain;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(0, now);
+    } catch {
+      // Context may be closed.
+    }
+    for (const osc of chain.oscs) {
+      osc.onended = null;
+      try {
+        osc.stop(now);
+      } catch {
+        // Already stopped or never started.
+      }
+    }
+    this.disconnectHoldChain(chain);
+  }
+
+  private flushStoppingHoldChains(): void {
+    if (this.stoppingHoldChains.size === 0) return;
+    const now = this.ctx ? this.ctx.currentTime : 0;
+    for (const chain of [...this.stoppingHoldChains]) {
+      this.forceKillHoldChain(chain, now);
+    }
+  }
 
   /** Starts the held-note synth: lowpass sweep ~320 Hz -> 2400 Hz over durationSec. */
   public startHoldCharge(durationSec: number, isClutch: boolean): void {
@@ -2391,23 +2756,9 @@ export class AudioEngine {
     saw.start(now);
     triangle.stop(safetyStop);
     saw.stop(safetyStop);
-    const chain = { oscs: [triangle, saw], sawLevel, filter, gain };
+    const chain: HoldChain = { oscs: [triangle, saw], sawLevel, filter, gain };
     saw.onended = () => {
-      for (const osc of chain.oscs) {
-        osc.onended = null;
-        try {
-          osc.disconnect();
-        } catch {
-          // Already disconnected.
-        }
-      }
-      for (const node of [chain.sawLevel, chain.filter, chain.gain]) {
-        try {
-          node.disconnect();
-        } catch {
-          // Already disconnected.
-        }
-      }
+      this.disconnectHoldChain(chain);
       if (this.holdChain === chain) this.holdChain = null;
     };
     this.holdChain = chain;
@@ -2421,6 +2772,7 @@ export class AudioEngine {
     const chain = this.holdChain;
     if (chain) {
       this.holdChain = null;
+      this.stoppingHoldChains.add(chain);
       const param = chain.gain.gain;
       const level = param.value;
       param.cancelScheduledValues(now);
@@ -2497,70 +2849,50 @@ export class AudioEngine {
     }
   }
 
-  /** Ramps gain down (~12 ms when running) and cleanly disconnects all held-synth nodes. */
-  public stopHoldChargeImmediate(): void {
-    const chain = this.holdChain;
-    if (!chain) return;
-    this.holdChain = null;
+  /** Ramps gain down (~12 ms when running) or hard-kills immediately when suspended/forced. */
+  public stopHoldChargeImmediate(forceHard = false): void {
     const ctx = this.ctx;
     const now = ctx ? ctx.currentTime : 0;
     const isRunning = ctx?.state === 'running';
-    const fadeSec = isRunning ? 0.012 : 0;
-    const stopAt = now + fadeSec;
+    const hardStop = forceHard || !isRunning;
 
-    const disconnectChain = () => {
-      for (const osc of chain.oscs) {
-        osc.onended = null;
-        try {
-          osc.disconnect();
-        } catch {
-          // Already disconnected.
-        }
+    if (hardStop) {
+      if (this.holdChain) {
+        const activeChain = this.holdChain;
+        this.holdChain = null;
+        this.forceKillHoldChain(activeChain, now);
       }
-      for (const node of [chain.sawLevel, chain.filter, chain.gain]) {
-        try {
-          node.disconnect();
-        } catch {
-          // Already disconnected.
-        }
-      }
-    };
+      this.flushStoppingHoldChains();
+      return;
+    }
+
+    const chain = this.holdChain;
+    if (!chain) return;
+    this.holdChain = null;
+    this.stoppingHoldChains.add(chain);
+    const fadeSec = 0.012;
+    const stopAt = now + fadeSec;
 
     try {
       const param = chain.gain.gain;
       const currentLevel = param.value;
       param.cancelScheduledValues(now);
-      if (fadeSec > 0) {
-        param.setValueAtTime(currentLevel, now);
-        param.linearRampToValueAtTime(0, stopAt);
-      } else {
-        param.setValueAtTime(0, now);
-      }
+      param.setValueAtTime(currentLevel, now);
+      param.linearRampToValueAtTime(0, stopAt);
     } catch {
       // Context may be closed.
     }
 
-    if (fadeSec > 0) {
-      const lastOsc = chain.oscs[chain.oscs.length - 1];
-      if (lastOsc) {
-        lastOsc.onended = disconnectChain;
+    const lastOsc = chain.oscs[chain.oscs.length - 1];
+    if (lastOsc) {
+      lastOsc.onended = () => this.disconnectHoldChain(chain);
+    }
+    for (const osc of chain.oscs) {
+      try {
+        osc.stop(stopAt + 0.003);
+      } catch {
+        // Already stopped.
       }
-      for (const osc of chain.oscs) {
-        try {
-          osc.stop(stopAt + 0.003);
-        } catch {
-          // Already stopped.
-        }
-      }
-    } else {
-      for (const osc of chain.oscs) {
-        try {
-          osc.stop(now);
-        } catch {
-          // Already stopped.
-        }
-      }
-      disconnectChain();
     }
   }
 

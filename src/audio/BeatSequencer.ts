@@ -300,6 +300,10 @@ export class BeatSequencer {
       window.clearInterval(this.timerId);
       this.timerId = null;
     }
+    this.nextStepIndex = 0;
+    this.trackStartCtxTime = 0;
+    this.stage = 'warmup';
+    this.riserTriggered = false;
   }
 
   /** Called from requestAnimationFrame and a 25 ms timer; audio events are scheduled against AudioContext time. */

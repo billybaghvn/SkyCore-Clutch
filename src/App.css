@@ -163,11 +163,11 @@ body.hide-cursor *,
   left: var(--safe-x);
   width: min(320px, calc(100vw - var(--safe-x) * 2));
   padding: 5px 12px 6px;
-  background: var(--bg-panel);
+  background: rgba(5, 12, 24, 0.84);
   border: 1px solid var(--border-subtle);
   border-left: 3px solid var(--accent);
   clip-path: var(--chamfer-sm, polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%));
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(12px);
   pointer-events: none;
   display: grid;
   gap: 4px;
@@ -181,17 +181,28 @@ body.hide-cursor *,
 }
 
 .hud-burst-bar.is-active {
-  border-color: var(--accent-bright);
+  border-color: var(--clutch-gold, var(--accent-bright));
   border-left-color: var(--accent-bright);
-  box-shadow: 0 0 18px rgba(105, 226, 255, 0.3);
+  box-shadow: 0 0 20px rgba(105, 226, 255, 0.34), inset 0 0 12px rgba(255, 214, 102, 0.12);
 }
 
 @keyframes burst-ready-pulse {
   0%, 100% {
     filter: brightness(1);
+    box-shadow: 0 0 12px rgba(255, 214, 102, 0.2);
   }
   50% {
-    filter: brightness(1.22);
+    filter: brightness(1.18);
+    box-shadow: 0 0 22px rgba(255, 214, 102, 0.48);
+  }
+}
+
+@keyframes burst-active-sheen {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
   }
 }
 
@@ -243,7 +254,26 @@ body.hide-cursor *,
 }
 
 .hud-burst-bar.is-active .hud-burst-fill {
-  background: linear-gradient(90deg, var(--accent-bright), var(--clutch-gold, var(--accent-bright)));
+  background: linear-gradient(
+    90deg,
+    var(--accent-bright),
+    var(--clutch-gold, #ffd666),
+    #f5d0fe,
+    var(--accent-bright)
+  );
+  background-size: 200% 100%;
+  animation: burst-active-sheen 1.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hud-burst-bar.is-ready {
+    animation: none;
+  }
+
+  .hud-burst-bar.is-active .hud-burst-fill {
+    animation: none;
+    background-size: 100% 100%;
+  }
 }
 
 /* Mobile / touch-only Overdrive Burst activation button */
@@ -722,7 +752,7 @@ body.hide-cursor *,
   padding: 0 10px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 800;
@@ -757,7 +787,7 @@ body.hide-cursor *,
   padding: 0 10px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 800;
@@ -768,7 +798,7 @@ body.hide-cursor *,
 
 .diff-pill small {
   color: inherit;
-  opacity: 0.72;
+  opacity: 0.82;
   font-size: 9px;
 }
 
@@ -906,28 +936,32 @@ body.hide-cursor *,
   align-items: center;
   gap: 5px;
   margin-top: 14px;
+  width: max-content;
+  max-width: min(760px, calc(100vw - 48px));
 }
 
 .controls-hint {
   margin: 0;
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.08em;
+  line-height: 1.7;
   text-shadow: 0 2px 10px rgba(2, 8, 18, 0.92);
 }
 
 .controls-hint kbd {
   display: inline-block;
-  padding: 3px 7px;
+  padding: 2px 6px;
   margin: 0 2px;
   border: 1px solid var(--accent-border);
   background: var(--bg-panel);
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 800;
+  white-space: nowrap;
 }
 
 .music-hint {
@@ -940,11 +974,124 @@ body.hide-cursor *,
   text-shadow: 0 2px 10px rgba(2, 8, 18, 0.95);
 }
 
-/* Top-Right Header Badges HUD Pill & Dropdown Popover */
+/* Top-Right Header How-To & Badges Pills & Dropdown Popovers */
+.howto-anchor,
 .badges-anchor {
   position: relative;
   display: inline-flex;
   align-items: center;
+}
+
+.howto-toggle {
+  gap: 6px;
+  padding: 0 11px;
+}
+
+.howto-toggle.active {
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.howto-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-dim);
+  color: var(--accent-bright);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 900;
+  line-height: 1;
+}
+
+.howto-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 12;
+  width: min(328px, calc(100vw - 24px));
+  padding: 12px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-top: 2px solid var(--accent);
+  clip-path: var(--chamfer-md);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.62);
+  text-align: left;
+}
+
+.howto-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--text-secondary);
+}
+
+.howto-esc {
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  color: var(--accent-bright);
+  font-size: 8px;
+  letter-spacing: 0.1em;
+}
+
+.howto-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.howto-list li {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--accent-border);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.howto-term {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: var(--accent-bright);
+}
+
+.howto-term em {
+  font-style: italic;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: 0.04em;
+}
+
+.howto-list li kbd {
+  display: inline-block;
+  padding: 1px 4px;
+  border: 1px solid var(--accent-border);
+  background: var(--bg-panel-solid);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.howto-list li em {
+  color: var(--text-primary);
 }
 
 .badges-toggle {

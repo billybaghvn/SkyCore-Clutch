@@ -287,6 +287,13 @@ function drawSnowflakeCrystal(
   }
 }
 
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export function renderFrame(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -309,10 +316,12 @@ export function renderFrame(
   droneSnapPop = 0,
   droneRapidSwitch = false,
   idleSoften = false,
+  burstActive = false,
 ): void {
   const palette = theme.canvas;
   const isWinter = theme.id === 'winter';
   const isOverclock = theme.id === 'overclock';
+  const reducedMotion = prefersReducedMotion();
 
   const cx = width / 2 + Math.sin(trackTime * 61) * shake;
   const minDim = Math.min(width, height);
@@ -509,6 +518,64 @@ export function renderFrame(
     ctx.strokeStyle = guide;
     ctx.lineWidth = 1.6;
     ctx.stroke();
+  }
+
+  // Hyper-Sync Burst subtle radial speed lines & outer rotating halo (low alpha, behind notes & core text).
+  if (burstActive && showNotes) {
+    const hyperPrimary = isOverclock
+      ? (isClutch ? '#FDE68A' : '#E9D5FF')
+      : isWinter
+        ? '#E0F2FE'
+        : palette.clutchSecondary;
+    const hyperSecondary = isOverclock
+      ? (isClutch ? '#C084FC' : '#F59E0B')
+      : palette.accentClutch;
+
+    // 1) Low-alpha radial speed streaks in the background.
+    if (!reducedMotion) {
+      const streakCount = 12;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.lineCap = 'round';
+      for (let i = 0; i < streakCount; i++) {
+        const theta = (i / streakCount) * Math.PI * 2 + trackTime * 0.28;
+        const phase = (trackTime * 2.2 + i * 0.37) % 1;
+        const startR = parryRadius * (1.28 + phase * 0.32);
+        const endR = startR + spawnRadius * (0.16 + (i % 3) * 0.05);
+        const alpha = Math.sin(phase * Math.PI) * 0.14;
+        if (alpha <= 0.005) continue;
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = i % 2 === 0 ? hyperPrimary : hyperSecondary;
+        ctx.lineWidth = i % 3 === 0 ? 1.8 : 1.1;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(theta) * startR, Math.sin(theta) * startR);
+        ctx.lineTo(Math.cos(theta) * endR, Math.sin(theta) * endR);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 2) Thin segmented halo rotating around the outer rim of the parry ring.
+    const haloRadius = parryRadius * 1.17;
+    const spin = reducedMotion ? 0 : trackTime * 1.15;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(spin);
+    ctx.lineCap = 'round';
+    ctx.shadowColor = hyperSecondary;
+    ctx.shadowBlur = 10;
+    const arcCount = 4;
+    const arcSpan = Math.PI * 0.24;
+    for (let i = 0; i < arcCount; i++) {
+      const startA = i * ((Math.PI * 2) / arcCount);
+      ctx.globalAlpha = reducedMotion ? 0.34 : 0.42 + (i % 2) * 0.12;
+      ctx.strokeStyle = i % 2 === 0 ? hyperPrimary : hyperSecondary;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, haloRadius, startA, startA + arcSpan);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   // Primary Parry Ring (frosted ice-blue + warm gold ticks in Winter).
@@ -893,32 +960,46 @@ export function renderFrame(
       ctx.save();
       ctx.lineCap = 'round';
       if (isOverclock) {
-        // Thicker, brighter hold tail with thin crisp rim and rounded end-cap for 148 BPM readability.
-        ctx.globalAlpha = Math.min(1, alpha * 0.78);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
-        ctx.lineWidth = 11.5;
+        // Energy-ribbon hold tail: amber -> electric violet gradient with crisp rim for 148 BPM clarity.
+        const ribbonGrad = ctx.createLinearGradient(hx, hy, tx, ty);
+        ribbonGrad.addColorStop(0, '#F59E0B');
+        ribbonGrad.addColorStop(0.5, '#D946EF');
+        ribbonGrad.addColorStop(1, '#A855F7');
+
+        ctx.globalAlpha = Math.min(1, alpha * 0.82);
+        ctx.strokeStyle = 'rgba(254, 243, 199, 0.82)';
+        ctx.lineWidth = 12;
         ctx.beginPath();
         ctx.moveTo(hx, hy);
         ctx.lineTo(tx, ty);
         ctx.stroke();
 
         ctx.globalAlpha = alpha;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 9;
+        ctx.strokeStyle = ribbonGrad;
+        ctx.lineWidth = 9.2;
         ctx.shadowColor = color;
-        ctx.shadowBlur = 10;
+        ctx.shadowBlur = 11;
         ctx.beginPath();
         ctx.moveTo(hx, hy);
         ctx.lineTo(tx, ty);
         ctx.stroke();
         ctx.shadowBlur = 0;
 
+        // Inner bright filament along the energy ribbon.
+        ctx.globalAlpha = Math.min(1, alpha * 0.55);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+
         ctx.globalAlpha = Math.min(1, alpha + 0.16);
         ctx.fillStyle = '#FFFFFF';
         ctx.beginPath();
-        ctx.arc(tx, ty, 4.6, 0, Math.PI * 2);
+        ctx.arc(tx, ty, 4.8, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = color;
+        ctx.strokeStyle = '#A855F7';
         ctx.lineWidth = 1.6;
         ctx.stroke();
       } else {
@@ -1121,20 +1202,135 @@ export function renderFrame(
       }
 
       const progress = Math.max(0, Math.min(1, note.holdProgress ?? 0));
+      if (isOverclock) {
+        // Energy-ribbon hold tail: amber -> electric violet gradient + inward-flowing sparks.
+        const activeRibbon = ctx.createLinearGradient(hx, hy, tx, ty);
+        activeRibbon.addColorStop(0, '#F59E0B');
+        activeRibbon.addColorStop(0.5, '#D946EF');
+        activeRibbon.addColorStop(1, '#A855F7');
+
+        ctx.globalAlpha = 0.84;
+        ctx.strokeStyle = 'rgba(254, 243, 199, 0.86)';
+        ctx.lineWidth = 12.2;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+
+        ctx.globalAlpha = 0.96;
+        ctx.strokeStyle = activeRibbon;
+        ctx.lineWidth = 9.4;
+        ctx.shadowColor = holdColor;
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        // Inner bright filament + small spark beads streaming inward toward the parry ring.
+        const tailLen = tailRadius - parryRadius;
+        if (tailLen > 10 && !reducedMotion) {
+          const sparkCount = 3;
+          for (let s = 0; s < sparkCount; s++) {
+            const flow = ((trackTime * 2.8 + progress * 1.4 + s / sparkCount) % 1);
+            const r = tailRadius - flow * tailLen;
+            const sx = cx + cosA * r;
+            const sy = cy + sinA * r;
+            const sparkAlpha = Math.sin(flow * Math.PI) * (0.65 + progress * 0.35);
+            ctx.globalAlpha = sparkAlpha;
+            ctx.fillStyle = s % 2 === 0 ? '#FEF3C7' : '#F5D0FE';
+            ctx.beginPath();
+            ctx.arc(sx, sy, 2.4 + progress * 1.1, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(tx, ty, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#A855F7';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else {
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = holdColor;
+        ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+      }
+
       const ringRadius = parryRadius * 0.62;
-      ctx.globalAlpha = 0.28;
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(cx, cy, ringRadius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress);
-      ctx.stroke();
+      if (isOverclock) {
+        // Thicker, clearer progress ring with brightness ramping up as holdProgress goes 0 -> 1.
+        const ringPulse = reducedMotion ? 1 : 0.92 + Math.sin(trackTime * 18) * 0.08 * progress;
+        const ringGrad = ctx.createLinearGradient(cx - ringRadius, cy, cx + ringRadius, cy);
+        ringGrad.addColorStop(0, '#F59E0B');
+        ringGrad.addColorStop(0.55, '#FDE68A');
+        ringGrad.addColorStop(1, '#C084FC');
+
+        ctx.globalAlpha = 0.32;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.globalAlpha = Math.min(1, (0.68 + progress * 0.32) * ringPulse);
+        ctx.strokeStyle = ringGrad;
+        ctx.lineWidth = 4.4 + progress * 1.2;
+        ctx.lineCap = 'round';
+        ctx.shadowColor = progress > 0.65 ? '#FDE68A' : '#A855F7';
+        ctx.shadowBlur = 10 + progress * 10;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringRadius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+      } else {
+        ctx.globalAlpha = 0.28;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringRadius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress);
+        ctx.stroke();
+      }
       ctx.restore();
+    }
+
+    // Completed Hold Note shockwave ring (OVERCLOCK only) centered on the struck lane point.
+    if (isOverclock) {
+      for (const note of notes) {
+        if (note.type !== 'hold' || note.holdState !== 'completed') continue;
+        const endTime = note.endTime ?? note.hitTime;
+        const age = trackTime - endTime;
+        if (age < -0.14 || age > 0.36) continue;
+        const norm = Math.max(0, Math.min(1, (age + 0.04) / 0.4));
+        const fade = 1 - norm;
+        const lx = cx + Math.cos(note.angle) * parryRadius;
+        const ly = cy + Math.sin(note.angle) * parryRadius;
+        const shockR = 14 + norm * 34;
+
+        ctx.save();
+        ctx.globalAlpha = fade * 0.85;
+        ctx.strokeStyle = norm < 0.45 ? '#FDE68A' : '#C084FC';
+        ctx.lineWidth = 3.2 * fade + 0.8;
+        ctx.shadowColor = '#F59E0B';
+        ctx.shadowBlur = 12 * fade;
+        ctx.beginPath();
+        ctx.arc(lx, ly, shockR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
   }
 
@@ -1268,6 +1464,7 @@ export function renderFrame(
     const judgeAlpha = feedbackAge < 0.2 ? 1 : Math.max(0, 1 - (feedbackAge - 0.2) / 0.42);
     const judgeY = cy - (combo >= 2 && showNotes ? 9 : 0) - feedbackAge * 12;
     const judgeColor = palette.judgmentColors[feedback.judgment] ?? '#ffffff';
+    const judgeText = feedback.judgment.toUpperCase();
     const isMiss = feedback.judgment === 'MISS';
     const isGood = feedback.judgment === 'GOOD';
     const judgeGlow = isMiss
@@ -1276,49 +1473,40 @@ export function renderFrame(
         ? '#F59E0B'
         : judgeColor;
 
+    // Soft radial dark glow locked to the core center — fades cleanly to transparent at the inner core rim.
+    const coreGlowRadius = Math.max(coreRadius * 0.96, parryRadius * 0.56);
+    ctx.save();
+    ctx.globalAlpha = judgeAlpha;
+    const textBackdrop = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreGlowRadius);
+    textBackdrop.addColorStop(0, 'rgba(5, 8, 16, 0.72)');
+    textBackdrop.addColorStop(0.58, 'rgba(5, 8, 16, 0.38)');
+    textBackdrop.addColorStop(1, 'rgba(5, 8, 16, 0)');
+    ctx.fillStyle = textBackdrop;
+    ctx.beginPath();
+    ctx.arc(cx, cy, coreGlowRadius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
     ctx.save();
     ctx.translate(cx, judgeY);
     ctx.scale(popScale, popScale);
     ctx.globalAlpha = judgeAlpha;
 
-    // High-contrast dark radial backdrop behind floating judgment typography
-    // (extra opaque on MISS and GOOD so text reads sharply over red miss flash and amber/violet core).
-    const backdropInner = isMiss ? 0.92 : isGood ? 0.86 : 0.72;
-    const backdropMid = isMiss ? 0.64 : isGood ? 0.52 : 0.34;
-    const textBackdrop = ctx.createRadialGradient(0, 0, 2, 0, 0, 64);
-    textBackdrop.addColorStop(0, `rgba(4, 2, 12, ${backdropInner})`);
-    textBackdrop.addColorStop(0.62, `rgba(4, 2, 12, ${backdropMid})`);
-    textBackdrop.addColorStop(1, 'rgba(4, 2, 12, 0)');
-    ctx.fillStyle = textBackdrop;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 64, 26, 0, 0, Math.PI * 2);
-    ctx.fill();
-    // Solid translucent dark disc with a faint rim keeps text sharp over the brightest core flash.
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 56, 21, 0, 0, Math.PI * 2);
-    ctx.fillStyle = isMiss || isGood ? 'rgba(4, 2, 12, 0.68)' : 'rgba(4, 2, 12, 0.6)';
-    ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-    ctx.stroke();
-
-    ctx.font = '900 22px "JetBrains Sans", system-ui, sans-serif';
+    ctx.font = '900 22px "JetBrains Sans", "Segoe UI", ui-sans-serif, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
-    // Pass 1: thick crisp dark outline + deep drop shadow for effortless contrast
-    ctx.lineWidth = isMiss || isGood ? 7.8 : 6.5;
-    ctx.strokeStyle = 'rgba(4, 2, 12, 0.99)';
-    ctx.shadowColor = 'rgba(2, 1, 8, 0.98)';
-    ctx.shadowBlur = 14;
-    ctx.shadowOffsetY = 2;
-    ctx.strokeText(feedback.judgment, 0, 0);
-    // Pass 2: bright luminous foreground fill + crisp accent glow
+    // Pass 1: crisp dark outer stroke for strong readability across all 3 themes
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = 'rgba(5, 8, 16, 0.92)';
+    ctx.shadowBlur = 0;
     ctx.shadowOffsetY = 0;
+    ctx.strokeText(judgeText, 0, 0);
+    // Pass 2: tier-colored fill with matching glow
     ctx.fillStyle = judgeColor;
     ctx.shadowColor = judgeGlow;
-    ctx.shadowBlur = isMiss || isGood ? 14 : isOverclock ? 10 : 14;
-    ctx.fillText(feedback.judgment, 0, 0);
+    ctx.shadowBlur = 14;
+    ctx.fillText(judgeText, 0, 0);
     ctx.restore();
   }
 
@@ -1434,7 +1622,7 @@ export function renderFrame(
     ctx.shadowBlur = 14;
     ctx.shadowOffsetY = 2;
     ctx.font = isGo
-      ? '900 60px "JetBrains Mono", monospace'
+      ? '900 52px "JetBrains Mono", monospace'
       : '900 76px "JetBrains Mono", monospace';
     ctx.strokeText(label, 0, 0);
     ctx.shadowOffsetY = 0;

@@ -319,6 +319,8 @@ export default function Game() {
   const [runEarnedIds, setRunEarnedIds] = useState<AchievementId[]>([]);
   const [badgesOpen, setBadgesOpen] = useState(false);
   const badgesOpenRef = useRef(false);
+  const [howToOpen, setHowToOpen] = useState(false);
+  const howToOpenRef = useRef(false);
   const [hud, setHud] = useState<GameSnapshot>(INITIAL_SNAPSHOT);
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -365,6 +367,14 @@ export default function Game() {
     });
   }, []);
 
+  const updateHowToOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setHowToOpen((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      howToOpenRef.current = resolved;
+      return resolved;
+    });
+  }, []);
+
   const isGameplayCursorHidden = hud.phase === 'PLAYING' || hud.phase === 'RESUMING';
 
   useEffect(() => {
@@ -385,16 +395,20 @@ export default function Game() {
     };
   }, []);
 
-  // Close the top-right badges popover when clicking outside it.
+  // Close the top-right popovers when clicking outside them.
   useEffect(() => {
-    if (!badgesOpen) return;
+    if (!badgesOpen && !howToOpen) return;
     const onOutsidePointerDown = (event: PointerEvent) => {
-      if (event.target instanceof HTMLElement && event.target.closest('.badges-anchor')) return;
-      updateBadgesOpen(false);
+      if (badgesOpen && !(event.target instanceof HTMLElement && event.target.closest('.badges-anchor'))) {
+        updateBadgesOpen(false);
+      }
+      if (howToOpen && !(event.target instanceof HTMLElement && event.target.closest('.howto-anchor'))) {
+        updateHowToOpen(false);
+      }
     };
     window.addEventListener('pointerdown', onOutsidePointerDown);
     return () => window.removeEventListener('pointerdown', onOutsidePointerDown);
-  }, [badgesOpen, updateBadgesOpen]);
+  }, [badgesOpen, howToOpen, updateBadgesOpen, updateHowToOpen]);
 
   const ensureIdleBgm = useCallback(async (fadeSec = 0.4) => {
     if (stateRef.current.phase !== 'IDLE' && stateRef.current.phase !== 'RESULT') return;
@@ -671,9 +685,9 @@ export default function Game() {
   }, [audio, spawnParticles]);
 
   /** Drops any hold state and silences the charge synth (Reset / RESULT / menu / unmount). */
-  const clearActiveHold = useCallback(() => {
+  const clearActiveHold = useCallback((forceHard = false) => {
     activeHoldRef.current = null;
-    audio.stopHoldChargeImmediate();
+    audio.stopHoldChargeImmediate(forceHard);
   }, [audio]);
 
   const startGame = useCallback(async () => {
@@ -681,6 +695,7 @@ export default function Game() {
     startingRef.current = true;
     exitAttractMode();
     updateBadgesOpen(false);
+    updateHowToOpen(false);
     setNewlyUnlockedIds([]);
     setRunEarnedIds([]);
     usedPauseRef.current = false;
@@ -726,7 +741,7 @@ export default function Game() {
     } finally {
       startingRef.current = false;
     }
-  }, [audio, clearActiveHold, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
+  }, [audio, clearActiveHold, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen, updateHowToOpen]);
 
   const pauseGame = useCallback(() => {
     const phase = stateRef.current.phase;
@@ -740,7 +755,7 @@ export default function Game() {
       if (heldNote) {
         freezeHoldProgress(heldNote, pausedTrackTimeRef.current - calibrationRef.current / 1000);
       }
-      audio.stopHoldChargeImmediate();
+      audio.stopHoldChargeImmediate(true);
       sequencer.pause();
       void audio.suspendGameplay();
     } else {
@@ -768,7 +783,7 @@ export default function Game() {
     if (startingRef.current) return;
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
-    clearActiveHold();
+    clearActiveHold(true);
     sequencer.stop();
     await audio.abortGameplayAndResume();
     await startGame();
@@ -778,10 +793,11 @@ export default function Game() {
     clearResultIdleTimer();
     exitAttractMode();
     updateBadgesOpen(false);
+    updateHowToOpen(false);
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
     burstEndTrackTimeRef.current = null;
-    clearActiveHold();
+    clearActiveHold(true);
     sequencer.stop();
 
     await audio.abortGameplayAndResume();
@@ -802,11 +818,11 @@ export default function Game() {
     setHud({ ...stateRef.current });
 
     if (!sequencer.isIdleRunning()) {
-      sequencer.startIdle(themeRef.current, 0.4);
+      sequencer.startIdle(themeRef.current, 0.05);
     } else {
-      sequencer.switchIdleTheme(themeRef.current, 0.35);
+      sequencer.switchIdleTheme(themeRef.current, 0.05);
     }
-  }, [audio, clearActiveHold, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
+  }, [audio, clearActiveHold, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen, updateHowToOpen]);
 
   const toggleMute = useCallback(() => {
     const nextMuted = !muted;
@@ -817,17 +833,15 @@ export default function Game() {
     }
   }, [audio, ensureIdleBgm, muted, sequencer]);
 
-  // Always block browser context menu during active gameplay / resuming, anywhere on the document.
+  // Unconditionally block browser context menu across all phases so right-click never leaks
+  // (e.g. "Save image as..." / XDM) over .game-shell or <canvas>.
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
-      const phase = stateRef.current.phase;
-      if (phase === 'PLAYING' || phase === 'RESUMING') {
-        event.preventDefault();
-        event.stopPropagation();
-      }
+      event.preventDefault();
+      event.stopPropagation();
     };
-    document.addEventListener('contextmenu', onContextMenu, { capture: true });
-    return () => document.removeEventListener('contextmenu', onContextMenu, { capture: true });
+    window.addEventListener('contextmenu', onContextMenu, { capture: true });
+    return () => window.removeEventListener('contextmenu', onContextMenu, { capture: true });
   }, []);
 
   // Auto-pause cleanly whenever the browser tab loses visibility during active gameplay.
@@ -887,8 +901,10 @@ export default function Game() {
         } else if (stateRef.current.phase === 'PAUSED') {
           event.preventDefault();
           beginResume();
-        } else if (stateRef.current.phase === 'IDLE' && badgesOpenRef.current) {
+        } else if (stateRef.current.phase === 'IDLE' && (badgesOpenRef.current || howToOpenRef.current)) {
+          event.preventDefault();
           updateBadgesOpen(false);
+          updateHowToOpen(false);
         }
         return;
       }
@@ -919,7 +935,7 @@ export default function Game() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [beginResume, pauseGame, startGame, triggerBurst, triggerParry, updateBadgesOpen]);
+  }, [beginResume, pauseGame, startGame, triggerBurst, triggerParry, updateBadgesOpen, updateHowToOpen]);
 
   // Hold release handling: keyup / pointerup / pointercancel / window.blur / unmount.
   useEffect(() => {
@@ -1136,6 +1152,7 @@ export default function Game() {
             snapshot.phase === 'IDLE' &&
             !attractModeRef.current &&
             !badgesOpenRef.current &&
+            !howToOpenRef.current &&
             ts - idleSinceRef.current >= ATTRACT_IDLE_MS
           ) {
             attractModeRef.current = true;
@@ -1402,6 +1419,10 @@ export default function Game() {
             shakeRef.current = Math.max(0, shakeRef.current - dt * 38);
           }
 
+          const isBurstActive = isAttract
+            ? attractBurstEndTimeRef.current !== null && attractTime < attractBurstEndTimeRef.current
+            : snapshot.burstActive;
+
           renderFrame(
             ctx,
             width,
@@ -1424,6 +1445,7 @@ export default function Game() {
             dronePointerRef.current.snapPop,
             dronePointerRef.current.isRapidSwitch,
             snapshot.phase === 'IDLE' && !isAttract,
+            isBurstActive,
           );
         }
       }
@@ -1520,43 +1542,88 @@ export default function Game() {
 
       <div className="top-controls" onPointerDown={(event) => event.stopPropagation()}>
         {hud.phase === 'IDLE' && !isAttractMode && (
-          <div className="badges-anchor">
-            <button
-              type="button"
-              className={`tactical-btn badges-toggle${badgesOpen ? ' active' : ''}`}
-              aria-expanded={badgesOpen}
-              onClick={() => {
-                idleSinceRef.current = performance.now();
-                updateBadgesOpen((open) => !open);
-              }}
-            >
-              <span className="badges-pip" aria-hidden="true" />
-              <span>BADGES</span>
-              <strong>{unlockedBadgeCount}/{ACHIEVEMENTS.length}</strong>
-            </button>
-            {badgesOpen && (
-              <div className="badges-popover" role="region" aria-label="Arcade achievements">
-                <div className="badges-popover-head">
-                  <span>ACHIEVEMENTS</span>
-                  <strong>{unlockedBadgeCount}/{ACHIEVEMENTS.length}</strong>
+          <>
+            <div className="howto-anchor">
+              <button
+                type="button"
+                className={`tactical-btn howto-toggle${howToOpen ? ' active' : ''}`}
+                aria-expanded={howToOpen}
+                aria-label="How to play"
+                onClick={() => {
+                  idleSinceRef.current = performance.now();
+                  updateBadgesOpen(false);
+                  updateHowToOpen((open) => !open);
+                }}
+              >
+                <span className="howto-icon" aria-hidden="true">?</span>
+                <span>HOW TO</span>
+              </button>
+              {howToOpen && (
+                <div className="howto-popover" role="dialog" aria-label="How to play">
+                  <div className="howto-popover-head">
+                    <span>HOW TO PLAY</span>
+                    <span className="howto-esc">ESC</span>
+                  </div>
+                  <ul className="howto-list">
+                    <li>
+                      <strong className="howto-term">PARRY</strong>
+                      <span><kbd>SPACE</kbd> / Left Click / Tap on the strike ring.</span>
+                    </li>
+                    <li>
+                      <strong className="howto-term">HOLD <em>(Overclock)</em></strong>
+                      <span>Hold <kbd>SPACE</kbd> / Left Click through the energy tail, release at the end for a bonus.</span>
+                    </li>
+                    <li>
+                      <strong className="howto-term">BURST ×2</strong>
+                      <span>At 100%, press <kbd>SHIFT</kbd> / <kbd>E</kbd> / Right Click to activate 5s <em>Hyper-Sync</em> (+15ms PERFECT).</span>
+                    </li>
+                    <li>
+                      <strong className="howto-term">CLUTCH ×3</strong>
+                      <span>Final 15s (45–60s) triples score — stacks with Burst for ×6.</span>
+                    </li>
+                  </ul>
                 </div>
-                <ul className="badges-list">
-                  {ACHIEVEMENTS.map((badge) => {
-                    const unlocked = achievements.unlockedIds.includes(badge.id);
-                    return (
-                      <li key={badge.id} className={unlocked ? 'unlocked' : 'locked'}>
-                        <span className="badge-icon">{badge.icon}</span>
-                        <span className="badge-copy">
-                          <strong>{badge.name}</strong>
-                          <small>{badge.description}</small>
-                        </span>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+            <div className="badges-anchor">
+              <button
+                type="button"
+                className={`tactical-btn badges-toggle${badgesOpen ? ' active' : ''}`}
+                aria-expanded={badgesOpen}
+                onClick={() => {
+                  idleSinceRef.current = performance.now();
+                  updateHowToOpen(false);
+                  updateBadgesOpen((open) => !open);
+                }}
+              >
+                <span className="badges-pip" aria-hidden="true" />
+                <span>BADGES</span>
+                <strong>{unlockedBadgeCount}/{ACHIEVEMENTS.length}</strong>
+              </button>
+              {badgesOpen && (
+                <div className="badges-popover" role="region" aria-label="Arcade achievements">
+                  <div className="badges-popover-head">
+                    <span>ACHIEVEMENTS</span>
+                    <strong>{unlockedBadgeCount}/{ACHIEVEMENTS.length}</strong>
+                  </div>
+                  <ul className="badges-list">
+                    {ACHIEVEMENTS.map((badge) => {
+                      const unlocked = achievements.unlockedIds.includes(badge.id);
+                      return (
+                        <li key={badge.id} className={unlocked ? 'unlocked' : 'locked'}>
+                          <span className="badge-icon">{badge.icon}</span>
+                          <span className="badge-copy">
+                            <strong>{badge.name}</strong>
+                            <small>{badge.description}</small>
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
+          </>
         )}
         {showActiveHud && (
           <button
@@ -1861,7 +1928,9 @@ export default function Game() {
             </button>
 
             <div className="controls-strip">
-              <p className="controls-hint">PRESS <kbd>SPACE</kbd> OR TAP ANYWHERE TO PARRY · <kbd>ESC</kbd> TO PAUSE</p>
+              <p className="controls-hint">
+                <kbd>SPACE / CLICK</kbd> Parry · <kbd>HOLD</kbd> Overclock · <kbd>SHIFT / E / RMB</kbd> Burst ×2 · <kbd>ESC</kbd> Pause
+              </p>
               <p className="music-hint">{activeTheme.musicHint}</p>
             </div>
             {storageError && <p className="storage-error" role="alert">{storageError}</p>}
