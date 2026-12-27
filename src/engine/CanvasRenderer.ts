@@ -4,19 +4,238 @@ import type { HitFeedback, Particle, PulseNote } from './type';
 
 const COUNTDOWN_LABELS = ['3', '2', '1', 'GO!'];
 
+export const POINTER_POP_DECAY_SEC = 0.09;
+const POINTER_WHIP_MIN_MS = 55;
+const POINTER_WHIP_MAX_MS = 90;
+const POINTER_WHIP_LEAD_RATIO = 0.35;
+const POINTER_RAPID_SWITCH_MS = 260;
+const POINTER_TRAIL_FADE_TAIL_SEC = 0.025;
+const POINTER_ANGLE_EPSILON = 0.01;
+const SMEAR_MAX_ALPHA_NORMAL = 0.72;
+const SMEAR_MAX_ALPHA_RAPID = 0.28;
+
 export interface DroneTrailPoint {
   angle: number;
   life: number;
+  maxLife: number;
+}
+
+export interface DronePointerState {
+  angle: number;
+  targetAngle: number;
+  moveStartAngle: number;
+  moveDelta: number;
+  moveElapsed: number;
+  whipDuration: number;
+  prevLane: number | null;
+  snapPop: number;
+  isRapidSwitch: boolean;
+  lastLaneChangeMs: number;
+  suppressNextWhip: boolean;
+}
+
+function normalizeAngle(angle: number): number {
+  return Math.atan2(Math.sin(angle), Math.cos(angle));
+}
+
+function shortestAngleDelta(from: number, to: number): number {
+  return Math.atan2(Math.sin(to - from), Math.cos(to - from));
+}
+
+export function angleToLane(angle: number): number {
+  return ((Math.round(angle / (Math.PI / 2)) % 4) + 4) % 4;
+}
+
+/**
+ * Deterministic #1 target selector: earliest `hitTime`, tie-broken by lowest `id`.
+ * Never oscillates between two notes within the same frame.
+ */
+export function selectNextTargetNote(notes: readonly PulseNote[]): PulseNote | null {
+  let best: PulseNote | null = null;
+  for (const note of notes) {
+    if (note.resolved) continue;
+    if (
+      best === null ||
+      note.hitTime < best.hitTime ||
+      (note.hitTime === best.hitTime && note.id < best.id)
+    ) {
+      best = note;
+    }
+  }
+  return best;
+}
+
+export function computeWhipDurationSec(timeToNextNoteMs: number): number {
+  const clampedMs = Math.max(
+    POINTER_WHIP_MIN_MS,
+    Math.min(POINTER_WHIP_MAX_MS, timeToNextNoteMs * POINTER_WHIP_LEAD_RATIO),
+  );
+  return clampedMs / 1000;
+}
+
+export function createDronePointerState(initialAngle = -Math.PI / 2): DronePointerState {
+  const normalized = normalizeAngle(initialAngle);
+  const defaultWhipSec = POINTER_WHIP_MAX_MS / 1000;
+  return {
+    angle: normalized,
+    targetAngle: normalized,
+    moveStartAngle: normalized,
+    moveDelta: 0,
+    moveElapsed: defaultWhipSec,
+    whipDuration: defaultWhipSec,
+    prevLane: angleToLane(normalized),
+    snapPop: 0,
+    isRapidSwitch: false,
+    lastLaneChangeMs: -Infinity,
+    suppressNextWhip: true,
+  };
+}
+
+/**
+ * Cleanly aligns the pointer with zero whip, zero angular smear, and zero scale bounce
+ * (used on game start, attract init, menu reset, and immediately after Resume from Pause).
+ */
+export function snapDronePointer(
+  state: DronePointerState,
+  angle: number,
+  trail: DroneTrailPoint[],
+): void {
+  const normalized = normalizeAngle(angle);
+  const defaultWhipSec = POINTER_WHIP_MAX_MS / 1000;
+  state.angle = normalized;
+  state.targetAngle = normalized;
+  state.moveStartAngle = normalized;
+  state.moveDelta = 0;
+  state.whipDuration = defaultWhipSec;
+  state.moveElapsed = defaultWhipSec;
+  state.prevLane = angleToLane(normalized);
+  state.snapPop = 0;
+  state.isRapidSwitch = false;
+  state.lastLaneChangeMs = -Infinity;
+  state.suppressNextWhip = true;
+  trail.length = 0;
+}
+
+/**
+ * Finishes settling the pointer onto a struck note's angle without injecting competing
+ * trail arcs or resetting rapid-switch cooldown tracking.
+ */
+export function settleDronePointerAtAngle(
+  state: DronePointerState,
+  angle: number,
+  trail: DroneTrailPoint[],
+): void {
+  const lane = angleToLane(angle);
+  if (state.prevLane === lane) {
+    const remaining = shortestAngleDelta(state.angle, angle);
+    state.angle += remaining;
+    state.targetAngle = state.angle;
+    state.moveStartAngle = state.angle;
+    state.moveDelta = 0;
+    state.moveElapsed = state.whipDuration;
+    return;
+  }
+
+  const normalized = normalizeAngle(angle);
+  state.angle = normalized;
+  state.targetAngle = normalized;
+  state.moveStartAngle = normalized;
+  state.moveDelta = 0;
+  state.moveElapsed = state.whipDuration;
+  state.prevLane = lane;
+  trail.length = 0;
+}
+
+/**
+ * Updates pointer whip kinematics with anti-strobe protections:
+ * - Only triggers whip + smear + scale bounce on genuine lane changes (`nextLane !== prevLane`
+ *   and `|angleDiff| > 0.01`), never on match init or the first frame after Resume.
+ * - Scales whip duration to `clamp(timeToNextNoteMs * 0.35, 55, 90)` ms so the pointer
+ *   finishes locking before impact without mid-whip cuts.
+ * - Flags consecutive lane switches `< 260ms` apart so renderer attenuates smear & bounce.
+ */
+export function updateDronePointer(
+  state: DronePointerState,
+  targetNote: PulseNote,
+  trackTimeSec: number,
+  dt: number,
+  trail: DroneTrailPoint[],
+): void {
+  const targetAngle = targetNote.angle;
+  const nextLane = angleToLane(targetAngle);
+
+  if (state.suppressNextWhip || state.prevLane === null) {
+    const normalized = normalizeAngle(targetAngle);
+    state.angle = normalized;
+    state.targetAngle = normalized;
+    state.moveStartAngle = normalized;
+    state.moveDelta = 0;
+    state.moveElapsed = state.whipDuration;
+    state.prevLane = nextLane;
+    state.snapPop = 0;
+    state.isRapidSwitch = false;
+    state.suppressNextWhip = false;
+    trail.length = 0;
+    return;
+  }
+
+  const normalizedCurrent = normalizeAngle(state.angle);
+  const angleDiff = shortestAngleDelta(normalizedCurrent, targetAngle);
+  const isRealLaneChange =
+    nextLane !== state.prevLane && Math.abs(angleDiff) > POINTER_ANGLE_EPSILON;
+
+  if (isRealLaneChange) {
+    const nowMs = trackTimeSec * 1000;
+    const sinceLastMs = nowMs - state.lastLaneChangeMs;
+    state.isRapidSwitch =
+      Number.isFinite(sinceLastMs) && sinceLastMs >= 0 && sinceLastMs < POINTER_RAPID_SWITCH_MS;
+    state.lastLaneChangeMs = nowMs;
+
+    const timeToNextNoteMs = Math.max(0, (targetNote.hitTime - trackTimeSec) * 1000);
+    const whipDurationSec = computeWhipDurationSec(timeToNextNoteMs);
+    const trailLife = whipDurationSec + POINTER_TRAIL_FADE_TAIL_SEC;
+
+    state.prevLane = nextLane;
+    state.moveStartAngle = normalizedCurrent;
+    state.moveDelta = angleDiff;
+    state.angle = normalizedCurrent;
+    state.targetAngle = normalizedCurrent + angleDiff;
+    state.whipDuration = whipDurationSec;
+    state.moveElapsed = 0;
+    state.snapPop = 1;
+
+    // Reset trail per whip so opposing consecutive sweeps never stack or invert arcs.
+    trail.length = 0;
+    trail.push({ angle: normalizedCurrent, life: trailLife, maxLife: trailLife });
+  }
+
+  if (state.moveElapsed < state.whipDuration) {
+    const prevAngle = state.angle;
+    state.moveElapsed = Math.min(state.whipDuration, state.moveElapsed + dt);
+    const t = state.whipDuration > 0 ? state.moveElapsed / state.whipDuration : 1;
+    const ease = 1 - (1 - t) ** 3;
+    state.angle = t >= 1 ? state.targetAngle : state.moveStartAngle + state.moveDelta * ease;
+
+    const movedAngle = state.angle - prevAngle;
+    if (Math.abs(movedAngle) > POINTER_ANGLE_EPSILON) {
+      const trailLife = state.whipDuration + POINTER_TRAIL_FADE_TAIL_SEC;
+      const segments = Math.max(1, Math.min(4, Math.ceil(Math.abs(movedAngle) / 0.25)));
+      for (let i = 0; i < segments; i++) {
+        const frac = i / segments;
+        trail.unshift({
+          angle: prevAngle + movedAngle * frac,
+          life: trailLife,
+          maxLife: trailLife,
+        });
+      }
+      if (trail.length > 18) trail.length = 18;
+    }
+  }
 }
 
 export interface ResumeCountdownState {
   label: string;
   progress: number;
-}
-
-function angleToLaneIndex(angle: number): number {
-  const normalized = ((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
-  return Math.round(normalized / (Math.PI / 2)) % 4;
 }
 
 function drawSnowflakeCrystal(
@@ -86,9 +305,14 @@ export function renderFrame(
   theme: ThemeConfig,
   dimBackdrop = false,
   resumeCountdown: ResumeCountdownState | null = null,
+  beatDuration = BEAT_DURATION,
+  droneSnapPop = 0,
+  droneRapidSwitch = false,
+  idleSoften = false,
 ): void {
   const palette = theme.canvas;
   const isWinter = theme.id === 'winter';
+  const isOverclock = theme.id === 'overclock';
 
   const cx = width / 2 + Math.sin(trackTime * 61) * shake;
   const minDim = Math.min(width, height);
@@ -97,7 +321,7 @@ export function renderFrame(
   const hudClearance = width <= 540 ? 164 : 120;
   const cy = Math.max(height * 0.565, spawnRadius + hudClearance) + Math.cos(trackTime * 47) * shake;
 
-  const beatPhase = (((trackTime % BEAT_DURATION) + BEAT_DURATION) % BEAT_DURATION) / BEAT_DURATION;
+  const beatPhase = (((trackTime % beatDuration) + beatDuration) % beatDuration) / beatDuration;
   const kickPulse = Math.exp(-beatPhase * (showNotes ? 7.5 : 5.5));
   const comboGlow = combo >= 30 ? 1 : combo >= 15 ? 0.65 : combo >= 8 ? 0.35 : 0;
 
@@ -120,16 +344,22 @@ export function renderFrame(
     ? 1 - feedbackAge / 0.28
     : 0;
 
-  // Compute active lane telegraphing for notes within [-80 ms, +300 ms].
-  const laneCharge = [0, 0, 0, 0];
+  // Collect visible unresolved notes once and deterministically lock #1 (hitTime asc, tie-break id).
+  const visibleNotes: PulseNote[] = [];
+  let nextTargetNote: PulseNote | null = null;
   if (showNotes) {
     for (const note of notes) {
       if (note.resolved) continue;
       const timeRemaining = note.hitTime - trackTime;
-      if (timeRemaining >= -0.08 && timeRemaining <= 0.3) {
-        const lane = angleToLaneIndex(note.angle);
-        const closeness = 1 - Math.max(0, timeRemaining) / 0.3;
-        laneCharge[lane] = Math.max(laneCharge[lane], 0.25 + closeness * 0.75);
+      const progress = 1 - timeRemaining / note.approachTime;
+      if (progress < 0 || progress > 1.15) continue;
+      visibleNotes.push(note);
+      if (
+        nextTargetNote === null ||
+        note.hitTime < nextTargetNote.hitTime ||
+        (note.hitTime === nextTargetNote.hitTime && note.id < nextTargetNote.id)
+      ) {
+        nextTargetNote = note;
       }
     }
   }
@@ -196,6 +426,23 @@ export function renderFrame(
       }
       ctx.restore();
     }
+  } else if (palette.ambientStyle === 'sparks') {
+    for (let i = 0; i < 68; i++) {
+      const seed = i * 97.3 + 11.9;
+      const riseSpeed = 28 + (i % 6) * 11;
+      const sway = Math.sin(trackTime * (1.2 + (i % 3) * 0.4) + seed) * 14;
+      const x = ((Math.sin(seed) * 0.5 + 0.5) * width + sway + width) % width;
+      const y = height - (((i * 61.3 + trackTime * riseSpeed) % (height + 32)) - 16);
+      const flicker = 0.24 + (Math.sin(trackTime * 4.5 + i * 2.1) + 1) * 0.22;
+      ctx.save();
+      ctx.globalAlpha = flicker;
+      ctx.fillStyle = i % 3 === 0 ? palette.ambientSecondary : i % 7 === 0 ? '#F8FAFC' : palette.ambientPrimary;
+      ctx.shadowColor = ctx.fillStyle;
+      ctx.shadowBlur = 8;
+      ctx.fillRect(x, y, i % 5 === 0 ? 2.5 : 1.6, 5 + (i % 4) * 3);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
   } else {
     for (let i = 0; i < 64; i++) {
       const seed = i * 127.1 + 31.7;
@@ -244,73 +491,24 @@ export function renderFrame(
     ctx.restore();
   }
 
-  // Four cardinal lane rails with active telegraph charge (< 300 ms).
+  // Subtle static cardinal lane rails (no charged beam or outer spawn dot/diamond clutter).
   for (let lane = 0; lane < 4; lane++) {
     const angle = (lane * Math.PI) / 2;
-    const charge = laneCharge[lane];
     const outerX = cx + Math.cos(angle) * spawnRadius;
     const outerY = cy + Math.sin(angle) * spawnRadius;
     const innerX = cx + Math.cos(angle) * parryRadius * 0.8;
     const innerY = cy + Math.sin(angle) * parryRadius * 0.8;
     const guide = ctx.createLinearGradient(innerX, innerY, outerX, outerY);
-    if (charge > 0) {
-      const stops = isClutch ? palette.laneChargeClutch : palette.laneChargeNormal;
-      guide.addColorStop(0, stops[0]);
-      guide.addColorStop(0.35, stops[1]);
-      guide.addColorStop(1, stops[2]);
-    } else {
-      guide.addColorStop(0, palette.laneIdleStops[0]);
-      guide.addColorStop(0.28, palette.laneIdleStops[1]);
-      guide.addColorStop(1, palette.laneIdleStops[2]);
-    }
+    guide.addColorStop(0, palette.laneIdleStops[0]);
+    guide.addColorStop(0.28, palette.laneIdleStops[1]);
+    guide.addColorStop(1, palette.laneIdleStops[2]);
 
     ctx.beginPath();
     ctx.moveTo(innerX, innerY);
     ctx.lineTo(outerX, outerY);
     ctx.strokeStyle = guide;
-    ctx.lineWidth = 2 + charge * 3.5;
-    if (charge > 0) {
-      ctx.shadowColor = accent;
-      ctx.shadowBlur = 16 * charge;
-    }
+    ctx.lineWidth = 1.6;
     ctx.stroke();
-    ctx.shadowBlur = 0;
-
-    // Glowing target reticle arc on the parry ring when lane is charged.
-    if (charge > 0) {
-      const arcSpan = 0.2 + charge * 0.14;
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, parryRadius, angle - arcSpan, angle + arcSpan);
-      ctx.strokeStyle = palette.arcPrimary;
-      ctx.lineWidth = 3.5 + charge * 3;
-      ctx.lineCap = 'round';
-      ctx.shadowColor = accent;
-      ctx.shadowBlur = 22;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Outer spawn anchor node (festive crimson-gold diamond in winter, glowing node in overdrive).
-    ctx.save();
-    ctx.translate(outerX, outerY);
-    ctx.fillStyle = charge > 0 ? '#ffffff' : isWinter ? '#F43F5E' : accent;
-    ctx.shadowColor = isWinter ? '#FBBF24' : accent;
-    ctx.shadowBlur = 12 + charge * 10;
-    if (isWinter) {
-      const s = 5.2 + charge * 2.6;
-      ctx.rotate(Math.PI / 4);
-      ctx.fillRect(-s / 2, -s / 2, s, s);
-      ctx.strokeStyle = '#FBBF24';
-      ctx.lineWidth = 1.4;
-      ctx.strokeRect(-s / 2 - 1.5, -s / 2 - 1.5, s + 3, s + 3);
-    } else {
-      ctx.beginPath();
-      ctx.arc(0, 0, 3 + charge * 2.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-    ctx.shadowBlur = 0;
   }
 
   // Primary Parry Ring (frosted ice-blue + warm gold ticks in Winter).
@@ -346,6 +544,35 @@ export function renderFrame(
       ctx.lineCap = 'round';
       ctx.stroke();
     }
+    ctx.restore();
+  }
+
+  // Single subtle illuminated tick/arc directly on the hit ring at #1's lane.
+  if (showNotes && nextTargetNote !== null) {
+    const targetAngle = nextTargetNote.angle;
+    const targetProgress = Math.max(
+      0,
+      Math.min(1, 1 - (nextTargetNote.hitTime - trackTime) / nextTargetNote.approachTime),
+    );
+    const arcSpan = 0.17 + targetProgress * 0.13;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, parryRadius, targetAngle - arcSpan, targetAngle + arcSpan);
+    ctx.strokeStyle = palette.arcPrimary;
+    ctx.lineWidth = 3.2 + targetProgress * 2.0;
+    ctx.lineCap = 'round';
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 12 + targetProgress * 8;
+    ctx.globalAlpha = 0.52 + targetProgress * 0.48;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(targetAngle) * (parryRadius - 7), cy + Math.sin(targetAngle) * (parryRadius - 7));
+    ctx.lineTo(cx + Math.cos(targetAngle) * (parryRadius + 7), cy + Math.sin(targetAngle) * (parryRadius + 7));
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 2.4;
+    ctx.globalAlpha = 0.72 + targetProgress * 0.28;
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -452,6 +679,35 @@ export function renderFrame(
   }
   ctx.restore();
 
+  // 5) Darker inner core contrast backing disc for crisp center judgment & combo legibility
+  //    (especially vital on OVERCLOCK's bright amber 0–45s and violet 45–60s glow).
+  if (isOverclock || showNotes) {
+    const discRadius = coreRadius * (isOverclock ? 0.88 : 0.72);
+    const backing = ctx.createRadialGradient(cx, cy, 0, cx, cy, discRadius);
+    if (isOverclock) {
+      backing.addColorStop(0, isClutch ? 'rgba(12, 6, 26, 0.88)' : 'rgba(11, 7, 22, 0.86)');
+      backing.addColorStop(0.62, isClutch ? 'rgba(14, 7, 30, 0.74)' : 'rgba(14, 8, 26, 0.72)');
+      backing.addColorStop(1, 'rgba(12, 7, 24, 0)');
+    } else {
+      backing.addColorStop(0, 'rgba(3, 10, 22, 0.56)');
+      backing.addColorStop(0.65, 'rgba(3, 10, 22, 0.28)');
+      backing.addColorStop(1, 'rgba(3, 10, 22, 0)');
+    }
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, discRadius, 0, Math.PI * 2);
+    ctx.fillStyle = backing;
+    ctx.fill();
+    if (isOverclock) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreRadius * 0.76, 0, Math.PI * 2);
+      ctx.strokeStyle = isClutch ? 'rgba(216, 180, 254, 0.34)' : 'rgba(253, 230, 138, 0.34)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   if (missFlash > 0) {
     ctx.beginPath();
     ctx.arc(cx, cy, coreRadius * 1.08, 0, Math.PI * 2);
@@ -463,39 +719,76 @@ export function renderFrame(
   }
 
   // --- Responsive Cloud-Drone ---
-  const orbitAngle = droneAngle + Math.sin(trackTime * 0.8) * 0.025;
+  const orbitAngle = showNotes ? droneAngle : droneAngle + Math.sin(trackTime * 0.8) * 0.025;
   const dx = cx + Math.cos(orbitAngle) * parryRadius;
   const dy = cy + Math.sin(orbitAngle) * parryRadius;
 
-  if (droneTrail.length > 1) {
-    ctx.save();
-    ctx.beginPath();
-    for (const [index, point] of [...droneTrail].reverse().entries()) {
-      const trailX = cx + Math.cos(point.angle) * parryRadius;
-      const trailY = cy + Math.sin(point.angle) * parryRadius;
-      if (index === 0) ctx.moveTo(trailX, trailY);
-      else ctx.lineTo(trailX, trailY);
+  // True curved orbital motion smear along the parry ring (monotonic per-whip arc, anti-strobe).
+  if (showNotes && droneTrail.length > 0) {
+    const oldest = droneTrail[droneTrail.length - 1];
+    const sweepTotal = orbitAngle - oldest.angle;
+    const sweepAbs = Math.abs(sweepTotal);
+    if (sweepAbs > POINTER_ANGLE_EPSILON && sweepAbs <= Math.PI + 0.05) {
+      const steps = Math.max(6, Math.min(18, Math.ceil(sweepAbs / 0.18)));
+      const headMaxLife = Math.max(0.001, droneTrail[0].maxLife || 0.115);
+      const headAlpha = Math.min(1, droneTrail[0].life / headMaxLife);
+      const maxSmearAlpha = droneRapidSwitch ? SMEAR_MAX_ALPHA_RAPID : SMEAR_MAX_ALPHA_NORMAL;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.shadowColor = isClutch ? palette.clutchSecondary : accent;
+      ctx.shadowBlur = droneRapidSwitch ? 6 : 14;
+      for (let i = 0; i < steps; i++) {
+        const f0 = i / steps;
+        const f1 = (i + 1) / steps;
+        const a0 = oldest.angle + sweepTotal * f0;
+        const a1 = oldest.angle + sweepTotal * f1;
+        const anticlockwise = sweepTotal < 0;
+        ctx.beginPath();
+        ctx.arc(cx, cy, parryRadius, a0, a1, anticlockwise);
+        ctx.strokeStyle = isClutch ? palette.droneTrailClutch : palette.droneTrailNormal;
+        ctx.lineWidth = (droneRapidSwitch ? 1.4 : 1.6) + f1 * (droneRapidSwitch ? 3.2 : 4.8);
+        ctx.globalAlpha = Math.min(maxSmearAlpha, headAlpha * (f1 * f1) * maxSmearAlpha);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
-    ctx.strokeStyle = isClutch ? palette.droneTrailClutch : palette.droneTrailNormal;
-    ctx.lineWidth = 6.5;
-    ctx.lineCap = 'round';
-    ctx.shadowColor = isClutch ? palette.clutchSecondary : accent;
-    ctx.shadowBlur = 16;
-    ctx.globalAlpha = Math.min(1, droneTrail[0].life / 0.16);
-    ctx.stroke();
-    ctx.restore();
   }
+
+  const targetApproach = showNotes && nextTargetNote !== null
+    ? Math.max(0, Math.min(1, 1 - (nextTargetNote.hitTime - trackTime) / nextTargetNote.approachTime))
+    : 0;
+  const chargeRamp = targetApproach * targetApproach;
 
   const shieldFlare = feedback && feedback.judgment !== 'MISS' && feedbackAge >= 0 && feedbackAge < 0.16
     ? 1 - feedbackAge / 0.16
     : 0;
 
+  const snapEase = droneSnapPop > 0 ? droneSnapPop * droneSnapPop : 0;
+  const snapScaleAmp = droneRapidSwitch ? 0.1 : 0.22;
+  const snapRingAlpha = droneRapidSwitch ? 0.22 : 0.65;
+
   ctx.save();
   ctx.translate(dx, dy);
+  if (snapEase > 0) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(0, 0, 22 + (1 - snapEase) * 8, 0, Math.PI * 2);
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = (droneRapidSwitch ? 1.2 : 1.8) * snapEase + 0.5;
+    ctx.globalAlpha = snapEase * snapRingAlpha;
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = droneRapidSwitch ? 6 : 12;
+    ctx.stroke();
+    ctx.restore();
+  }
   ctx.rotate(orbitAngle);
+  const pointerScale = (1 + snapEase * snapScaleAmp) * (1 + chargeRamp * (droneRapidSwitch ? 0 : 0.06));
+  if (pointerScale !== 1) {
+    ctx.scale(pointerScale, pointerScale);
+  }
 
   // Rear thruster flame plume.
-  const flameLen = 11 + kickPulse * 8 + Math.sin(trackTime * 48) * 3;
+  const flameLen = 11 + kickPulse * 8 + chargeRamp * 6 + Math.sin(trackTime * 48) * 3;
   const flameGrad = ctx.createLinearGradient(-8, 0, -8 - flameLen, 0);
   flameGrad.addColorStop(0, '#ffffff');
   flameGrad.addColorStop(0.45, isClutch ? palette.droneFlameClutch : palette.droneFlameNormal);
@@ -511,7 +804,7 @@ export function renderFrame(
   // Winged Cloud-Drone body.
   const droneColors = isClutch ? palette.droneFillClutch : palette.droneFillNormal;
   ctx.shadowColor = isClutch ? palette.clutchSecondary : palette.accentNormal;
-  ctx.shadowBlur = 22 + comboGlow * 12;
+  ctx.shadowBlur = 22 + comboGlow * 12 + chargeRamp * 12;
   const droneFill = ctx.createLinearGradient(-12, -11, 20, 11);
   droneFill.addColorStop(0, droneColors[0]);
   droneFill.addColorStop(0.45, droneColors[1]);
@@ -527,7 +820,7 @@ export function renderFrame(
   ctx.fillStyle = droneFill;
   ctx.fill();
   ctx.strokeStyle = isWinter ? '#FDE68A' : '#f8ffff';
-  ctx.lineWidth = 1.6;
+  ctx.lineWidth = 1.6 + chargeRamp * 0.5;
   ctx.stroke();
 
   // Inner chevron accent.
@@ -539,120 +832,173 @@ export function renderFrame(
   ctx.lineWidth = 2.1;
   ctx.stroke();
 
-  // Forward parry shield arc.
+  // Forward parry shield arc (brightens smoothly as #1 approaches).
   ctx.beginPath();
-  ctx.arc(4, 0, 20 + shieldFlare * 5, -0.78, 0.78);
+  ctx.arc(4, 0, 20 + shieldFlare * 5 + chargeRamp * 1.5, -0.78, 0.78);
   ctx.strokeStyle = shieldFlare > 0
     ? '#ffffff'
     : isClutch ? palette.droneShieldClutch : palette.droneShieldNormal;
-  ctx.lineWidth = 2 + shieldFlare * 3.5;
+  ctx.lineWidth = 2 + chargeRamp * 1.2 + shieldFlare * 3.5;
   ctx.lineCap = 'round';
   ctx.shadowColor = shieldFlare > 0 ? palette.arcGlow : accent;
-  ctx.shadowBlur = 12 + shieldFlare * 20;
+  ctx.shadowBlur = 12 + chargeRamp * 10 + shieldFlare * 20;
   ctx.stroke();
   ctx.shadowBlur = 0;
   ctx.restore();
 
-  // --- Incoming Pulse Notes / Drones with Directional Comet Tails ---
-  if (showNotes) {
+  // IDLE: dark radial backdrop mutes the background core + arrow so they never cut through the menu cards.
+  if (idleSoften) {
+    const softenRadius = parryRadius * 2.4;
+    const soften = ctx.createRadialGradient(cx, cy, 0, cx, cy, softenRadius);
+    soften.addColorStop(0, 'rgba(3, 8, 18, 0.95)');
+    soften.addColorStop(0.7, 'rgba(3, 8, 18, 0.9)');
+    soften.addColorStop(1, 'rgba(3, 8, 18, 0)');
+    ctx.save();
+    ctx.fillStyle = soften;
+    ctx.beginPath();
+    ctx.arc(cx, cy, softenRadius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // --- Incoming Pulse Notes (clear #1 vs #2/#3 hierarchy, zero radial tail beams) ---
+  if (showNotes && visibleNotes.length > 0) {
     const laneTravel = spawnRadius - parryRadius;
-    for (const note of notes) {
-      if (note.resolved) continue;
+
+    // Render upcoming notes (#2, #3) first so the single earliest target (#1) always sits on top.
+    const drawOrder = nextTargetNote
+      ? [...visibleNotes.filter((n) => n.id !== nextTargetNote.id), nextTargetNote]
+      : visibleNotes;
+    // Waiting rank (#2, #3, ...) by hit order so far-future notes fade further.
+    const waitingRank = new Map<number, number>();
+    [...visibleNotes]
+      .sort((a, b) => a.hitTime - b.hitTime || a.id - b.id)
+      .forEach((n, i) => waitingRank.set(n.id, i + 1));
+
+    for (const note of drawOrder) {
       const timeRemaining = note.hitTime - trackTime;
       const progress = 1 - timeRemaining / note.approachTime;
-      if (progress < 0 || progress > 1.15) continue;
-
+      const isNextTarget = nextTargetNote !== null && note.id === nextTargetNote.id;
       const isClutchNote = note.hitTime >= 45;
+      const baseRadius = isClutchNote ? 13 : 12.5;
       const radius = spawnRadius - laneTravel * progress;
       const nx = cx + Math.cos(note.angle) * radius;
       const ny = cy + Math.sin(note.angle) * radius;
-      const pulseSize = (isClutchNote ? 13 : 12.5) + Math.sin(trackTime * 20 + note.id) * 1.4;
-      const tailLen = laneTravel * (isClutchNote ? 0.24 : 0.17);
-      const tailRadius = Math.min(spawnRadius, radius + tailLen);
-      const tx = cx + Math.cos(note.angle) * tailRadius;
-      const ty = cy + Math.sin(note.angle) * tailRadius;
+      const noteColor = isClutchNote ? palette.noteClutch : palette.noteNormal;
+      const inSweetSpot = Math.abs(timeRemaining) <= 0.055;
 
-      const perpX = -Math.sin(note.angle) * pulseSize * 0.72;
-      const perpY = Math.cos(note.angle) * pulseSize * 0.72;
-      const tailGrad = ctx.createLinearGradient(nx, ny, tx, ty);
-      tailGrad.addColorStop(0, isClutchNote ? palette.noteTailClutch : palette.noteTailNormal);
-      if (isWinter && !isClutchNote) {
-        tailGrad.addColorStop(0.55, 'rgba(251, 191, 36, 0.36)');
+      ctx.save();
+
+      if (!isNextTarget) {
+        // Non-active upcoming notes (#2, #3): much smaller (0.72x) and dim, no white halo/core.
+        const pulseSize = baseRadius * 0.72;
+        ctx.globalAlpha = (waitingRank.get(note.id) ?? 2) <= 2 ? 0.42 : 0.25;
+
+        if (note.isDouble) {
+          ctx.beginPath();
+          ctx.arc(nx, ny, pulseSize + 4.2, 0, Math.PI * 2);
+          ctx.strokeStyle = palette.noteDoubleRing;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(nx, ny, pulseSize, 0, Math.PI * 2);
+        ctx.fillStyle = noteColor;
+        ctx.shadowColor = noteColor;
+        ctx.shadowBlur = 7;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        if (isWinter) {
+          ctx.beginPath();
+          ctx.arc(nx, ny, pulseSize - 0.5, 0, Math.PI * 2);
+          ctx.strokeStyle = isClutchNote ? '#F43F5E' : '#FBBF24';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        } else if (isOverclock) {
+          // Slight rim contrast boost on waiting OVERCLOCK notes for peripheral 148 BPM tracking.
+          ctx.beginPath();
+          ctx.arc(nx, ny, pulseSize - 0.4, 0, Math.PI * 2);
+          ctx.strokeStyle = isClutchNote
+            ? 'rgba(254, 243, 199, 0.78)'
+            : 'rgba(233, 213, 255, 0.88)';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+        }
+
+        ctx.restore();
+        continue;
       }
-      tailGrad.addColorStop(1, 'rgba(255, 85, 121, 0)');
+
+      // Single earliest unhit note (#1): full brightness, 1.12x pulsing scale, white core & target ring.
+      const haloPulse = 0.5 + 0.5 * Math.sin(trackTime * 18);
+      const pulseSize = baseRadius * (1.12 + Math.sin(trackTime * 20) * 0.025);
+
+      // Clean pulsing target ring around #1.
+      const targetRingRadius = pulseSize * (1.36 + haloPulse * 0.14);
+      ctx.save();
       ctx.beginPath();
-      ctx.moveTo(nx + perpX, ny + perpY);
-      ctx.lineTo(tx, ty);
-      ctx.lineTo(nx - perpX, ny - perpY);
-      ctx.closePath();
-      ctx.fillStyle = tailGrad;
-      ctx.fill();
+      ctx.arc(nx, ny, targetRingRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255, 255, 255, ${0.78 + haloPulse * 0.22})`;
+      ctx.lineWidth = 2.4;
+      ctx.shadowColor = palette.noteSweetGlow;
+      ctx.shadowBlur = 16;
+      ctx.stroke();
+      ctx.restore();
 
       // Double-tap indicator accent ring.
       if (note.isDouble) {
         ctx.beginPath();
-        ctx.arc(nx, ny, pulseSize + 5.5, 0, Math.PI * 2);
+        ctx.arc(nx, ny, pulseSize + 4.5, 0, Math.PI * 2);
         ctx.strokeStyle = palette.noteDoubleRing;
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 2.1;
         ctx.stroke();
       }
 
-      // Main pulse orb / incoming drone body.
-      const noteColor = isClutchNote ? palette.noteClutch : palette.noteNormal;
+      // Main pulse orb body.
       ctx.beginPath();
       ctx.arc(nx, ny, pulseSize, 0, Math.PI * 2);
       ctx.fillStyle = noteColor;
-      ctx.shadowColor = noteColor;
-      ctx.shadowBlur = isClutchNote ? 24 : 20;
+      ctx.shadowColor = '#FFFFFF';
+      ctx.shadowBlur = 26;
       ctx.fill();
       ctx.shadowBlur = 0;
 
-      // Festive crimson + warm gold trim on incoming Winter drones from second 0 to 60.
+      // Crisp bright white rim on #1 (paired with festive gold inner accent on Winter).
+      ctx.beginPath();
+      ctx.arc(nx, ny, pulseSize, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
       if (isWinter) {
         ctx.beginPath();
-        ctx.arc(nx, ny, pulseSize - 0.5, 0, Math.PI * 2);
-        ctx.strokeStyle = isClutchNote ? '#F43F5E' : '#FBBF24';
-        ctx.lineWidth = 2.2;
+        ctx.arc(nx, ny, pulseSize - 2.2, 0, Math.PI * 2);
+        ctx.strokeStyle = '#FBBF24';
+        ctx.lineWidth = 1.4;
         ctx.stroke();
-
-        // Crisp inward-pointing gold chevron accent.
-        const inwardAngle = note.angle + Math.PI;
-        ctx.save();
-        ctx.translate(nx, ny);
-        ctx.rotate(inwardAngle);
-        ctx.beginPath();
-        ctx.moveTo(5.5, 0);
-        ctx.lineTo(-2.5, -5);
-        ctx.lineTo(-2.5, 5);
-        ctx.closePath();
-        ctx.fillStyle = isClutchNote ? '#FFFBEB' : '#FDE68A';
-        ctx.fill();
-        ctx.restore();
-      } else {
-        // Hot white center core (Overdrive).
-        ctx.beginPath();
-        ctx.arc(nx, ny, pulseSize * 0.42, 0, Math.PI * 2);
-        ctx.fillStyle = '#fff9fc';
-        ctx.fill();
       }
 
-      // Contracting timing halo flashes crisp white/gold in the strike window.
-      const inSweetSpot = Math.abs(timeRemaining) <= 0.055;
-      const timingRadius = pulseSize + Math.max(0, 1 - progress) * 32;
+      // Crisp white inner core on #1 for instant hit-order clarity across all 3 editions.
+      ctx.beginPath();
+      ctx.arc(nx, ny, pulseSize * 0.52, 0, Math.PI * 2);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+
+      // Contracting timing ring flashes crisp white/gold in the strike window.
+      const timingRadius = pulseSize + Math.max(0, 1 - progress) * 30;
       ctx.beginPath();
       ctx.arc(nx, ny, timingRadius, 0, Math.PI * 2);
       ctx.strokeStyle = inSweetSpot
         ? palette.noteSweetSpot
-        : isWinter
-          ? `rgba(254, 243, 199, ${0.28 + progress * 0.56})`
-          : `rgba(255, 242, 248, ${0.24 + progress * 0.56})`;
-      ctx.lineWidth = inSweetSpot ? 3.2 : 2;
-      if (inSweetSpot) {
-        ctx.shadowColor = palette.noteSweetGlow;
-        ctx.shadowBlur = 14;
-      }
+        : `rgba(255, 255, 255, ${0.48 + progress * 0.5})`;
+      ctx.lineWidth = inSweetSpot ? 3.4 : 2.3;
+      ctx.shadowColor = palette.noteSweetGlow;
+      ctx.shadowBlur = inSweetSpot ? 16 : 10;
       ctx.stroke();
       ctx.shadowBlur = 0;
+      ctx.restore();
     }
   }
 
@@ -783,23 +1129,128 @@ export function renderFrame(
   // Floating judgment label centered inside the SkyCore, clear of all 4 lanes.
   if (feedback && feedbackAge >= 0 && feedbackAge < 0.62 && !resumeCountdown) {
     const popScale = 1 + Math.max(0, 1 - feedbackAge / 0.12) * 0.18;
+    const judgeAlpha = feedbackAge < 0.2 ? 1 : Math.max(0, 1 - (feedbackAge - 0.2) / 0.42);
+    const judgeY = cy - (combo >= 2 && showNotes ? 9 : 0) - feedbackAge * 12;
+    const judgeColor = palette.judgmentColors[feedback.judgment] ?? '#ffffff';
+    const isMiss = feedback.judgment === 'MISS';
+    const isGood = feedback.judgment === 'GOOD';
+    const judgeGlow = isMiss
+      ? '#FF2E5B'
+      : isGood
+        ? '#F59E0B'
+        : judgeColor;
+
     ctx.save();
-    ctx.translate(cx, cy - feedbackAge * 12);
+    ctx.translate(cx, judgeY);
     ctx.scale(popScale, popScale);
-    ctx.globalAlpha = 1 - feedbackAge / 0.62;
+    ctx.globalAlpha = judgeAlpha;
+
+    // High-contrast dark radial backdrop behind floating judgment typography
+    // (extra opaque on MISS and GOOD so text reads sharply over red miss flash and amber/violet core).
+    const backdropInner = isMiss ? 0.92 : isGood ? 0.86 : 0.72;
+    const backdropMid = isMiss ? 0.64 : isGood ? 0.52 : 0.34;
+    const textBackdrop = ctx.createRadialGradient(0, 0, 2, 0, 0, 64);
+    textBackdrop.addColorStop(0, `rgba(4, 2, 12, ${backdropInner})`);
+    textBackdrop.addColorStop(0.62, `rgba(4, 2, 12, ${backdropMid})`);
+    textBackdrop.addColorStop(1, 'rgba(4, 2, 12, 0)');
+    ctx.fillStyle = textBackdrop;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 64, 26, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Solid translucent dark disc with a faint rim keeps text sharp over the brightest core flash.
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 56, 21, 0, 0, Math.PI * 2);
+    ctx.fillStyle = isMiss || isGood ? 'rgba(4, 2, 12, 0.68)' : 'rgba(4, 2, 12, 0.6)';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+    ctx.stroke();
+
     ctx.font = '900 22px "JetBrains Sans", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = 5;
-    ctx.strokeStyle = 'rgba(3, 12, 26, 0.9)';
+    // Pass 1: thick crisp dark outline + deep drop shadow for effortless contrast
+    ctx.lineWidth = isMiss || isGood ? 7.8 : 6.5;
+    ctx.strokeStyle = 'rgba(4, 2, 12, 0.99)';
+    ctx.shadowColor = 'rgba(2, 1, 8, 0.98)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 2;
     ctx.strokeText(feedback.judgment, 0, 0);
-    ctx.fillStyle = palette.judgmentColors[feedback.judgment] ?? '#ffffff';
-    ctx.shadowColor = ctx.fillStyle;
-    ctx.shadowBlur = 16;
+    // Pass 2: bright luminous foreground fill + crisp accent glow
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = judgeColor;
+    ctx.shadowColor = judgeGlow;
+    ctx.shadowBlur = isMiss || isGood ? 14 : isOverclock ? 10 : 14;
     ctx.fillText(feedback.judgment, 0, 0);
     ctx.restore();
   }
+
+  // Crisp center combo readout inside the dark core backing disc during active play.
+  if (showNotes && combo >= 2 && !resumeCountdown && trackTime >= beatDuration * 4) {
+    const comboScale = 1 + corePunch * 0.45;
+    const comboY = cy + 19;
+    ctx.save();
+    ctx.translate(cx, comboY);
+    ctx.scale(comboScale, comboScale);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 30, 13, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(4, 2, 12, 0.58)';
+    ctx.fill();
+    ctx.font = '800 13px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = 'rgba(4, 3, 14, 0.95)';
+    ctx.shadowColor = 'rgba(2, 1, 10, 0.92)';
+    ctx.shadowBlur = 8;
+    ctx.shadowOffsetY = 1;
+    const comboLabel = `${combo}×`;
+    ctx.strokeText(comboLabel, 0, 0);
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = isClutch ? palette.countdownGo : '#F8FAFC';
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 8;
+    ctx.fillText(comboLabel, 0, 0);
+    ctx.restore();
+  }
+
+  // Helper to draw countdown status banner cleanly below the Parry Ring (never overlapping core/parry rings).
+  const drawCountdownStatusPill = (text: string) => {
+    const bannerY = Math.min(height - 26, cy + parryRadius + Math.max(30, parryRadius * 0.28));
+    ctx.save();
+    ctx.font = '800 11px "JetBrains Mono", monospace';
+    ctx.letterSpacing = '0.22em';
+    const textW = ctx.measureText(text).width;
+    const pillW = Math.max(118, textW + 28);
+    const pillH = 24;
+    const rx = cx - pillW / 2;
+    const ry = bannerY - pillH / 2;
+
+    ctx.fillStyle = 'rgba(6, 5, 16, 0.88)';
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.25;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.roundRect(rx, ry, pillW, pillH, 4);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 3.2;
+    ctx.strokeStyle = 'rgba(4, 3, 14, 0.94)';
+    ctx.strokeText(text, cx, bannerY + 0.5);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 8;
+    ctx.fillText(text, cx, bannerY + 0.5);
+    ctx.restore();
+  };
 
   // Snappy 3 - 2 - 1 Resume Countdown (when unpausing mid-song).
   if (resumeCountdown) {
@@ -810,31 +1261,26 @@ export function renderFrame(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = 6;
-    ctx.strokeStyle = 'rgba(3, 12, 26, 0.9)';
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = 'rgba(4, 3, 14, 0.96)';
+    ctx.shadowColor = 'rgba(2, 1, 10, 0.92)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 2;
     ctx.font = '900 76px "JetBrains Mono", monospace';
     ctx.strokeText(resumeCountdown.label, 0, 0);
+    ctx.shadowOffsetY = 0;
     ctx.fillStyle = palette.countdownGo;
     ctx.shadowColor = palette.countdownGo;
-    ctx.shadowBlur = 28;
+    ctx.shadowBlur = 24;
     ctx.fillText(resumeCountdown.label, 0, 0);
     ctx.restore();
 
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'rgba(234, 252, 255, 0.92)';
-    ctx.shadowColor = accent;
-    ctx.shadowBlur = 10;
-    ctx.font = '800 10px "JetBrains Mono", monospace';
-    ctx.letterSpacing = '0.24em';
-    ctx.fillText('RESUMING', cx, cy + 52);
-    ctx.restore();
-  } else if (showNotes && trackTime < BEAT_DURATION * 4) {
-    // 128 BPM-locked 3 - 2 - 1 - GO! start countdown.
+    drawCountdownStatusPill('RESUMING');
+  } else if (showNotes && trackTime < beatDuration * 4) {
+    // BPM-locked 3 - 2 - 1 - GO! start countdown.
     const clamped = Math.max(0, trackTime);
-    const beatIdx = Math.min(3, Math.floor(clamped / BEAT_DURATION));
-    const localFrac = (clamped - beatIdx * BEAT_DURATION) / BEAT_DURATION;
+    const beatIdx = Math.min(3, Math.floor(clamped / beatDuration));
+    const localFrac = (clamped - beatIdx * beatDuration) / beatDuration;
     const isGo = beatIdx === 3;
     const label = COUNTDOWN_LABELS[beatIdx];
     const scale = 1 + (1 - localFrac) * 0.22;
@@ -846,29 +1292,24 @@ export function renderFrame(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = 6;
-    ctx.strokeStyle = 'rgba(3, 12, 26, 0.86)';
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = 'rgba(4, 3, 14, 0.96)';
+    ctx.shadowColor = 'rgba(2, 1, 10, 0.92)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 2;
     ctx.font = isGo
       ? '900 60px "JetBrains Mono", monospace'
       : '900 76px "JetBrains Mono", monospace';
     ctx.strokeText(label, 0, 0);
+    ctx.shadowOffsetY = 0;
     ctx.fillStyle = isGo ? palette.countdownGo : palette.countdownNum;
     ctx.shadowColor = isGo ? palette.countdownGo : accent;
-    ctx.shadowBlur = isGo ? 32 : 26;
+    ctx.shadowBlur = isGo ? 26 : 22;
     ctx.fillText(label, 0, 0);
     ctx.restore();
 
     if (!isGo) {
-      ctx.save();
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = 'rgba(234, 252, 255, 0.9)';
-      ctx.shadowColor = accent;
-      ctx.shadowBlur = 10;
-      ctx.font = '800 10px "JetBrains Mono", monospace';
-      ctx.letterSpacing = '0.24em';
-      ctx.fillText('GET READY', cx, cy + 52);
-      ctx.restore();
+      drawCountdownStatusPill('GET READY');
     }
   }
 

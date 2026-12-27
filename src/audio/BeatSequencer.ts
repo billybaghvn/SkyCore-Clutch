@@ -2,6 +2,7 @@ import type { AudioEngine, EnergyStage } from './AudioEngine';
 import type { ThemeId } from '../themes';
 
 export const BPM = 128;
+export const OVERCLOCK_BPM = 148;
 export const BEAT_DURATION = 60 / BPM;
 export const TRACK_DURATION = 60;
 const STEPS_PER_BEAT = 4;
@@ -85,6 +86,144 @@ const IDLE_WINTER_CHIMES: Array<Record<number, number>> = [
   { 0: 68, 2: 64, 3: 68, 4: 71, 6: 64 }, // E:  G#4 - E4 G#4 - B4 - E4
 ];
 
+// Overclock: 148 BPM liquid-cyber DnB / breakbeat in A minor.
+// Cycle A: Am9 -> G6 -> Fmaj7(9) -> Dm9
+const OVERCLOCK_CHORDS = [
+  [57, 60, 64, 67, 71], // Am9
+  [55, 59, 62, 64, 67], // G6
+  [53, 57, 60, 64, 69], // Fmaj7(9)
+  [50, 53, 57, 60, 64], // Dm9
+];
+// Cycle B (4-bar harmonic variation for 20s–44s Escalation & Clutch momentum):
+// Am9 -> Cmaj7(9) -> Fmaj7(9) -> Em9 (lifts up in bar 2 & pulls back into Am9 on bar 4)
+const OVERCLOCK_CHORDS_B = [
+  [57, 60, 64, 67, 71], // Am9
+  [60, 64, 67, 71, 74], // Cmaj7(9)
+  [53, 57, 60, 64, 69], // Fmaj7(9)
+  [52, 55, 59, 62, 67], // Em9
+];
+// Sub-bass notes locked strictly under ~90 Hz (41.2 Hz – 82.4 Hz).
+const OVERCLOCK_SUB_BARS: Array<{ main: number; glide: number; tail?: number }> = [
+  { main: 33, glide: 36 },           // A1 (55Hz) -> C2 (65Hz)
+  { main: 31, glide: 35 },           // G1 (49Hz) -> B1 (62Hz)
+  { main: 29, glide: 33 },           // F1 (44Hz) -> A1 (55Hz)
+  { main: 38, glide: 36, tail: 35 }, // D2 (73Hz) -> C2 (65Hz) -> B1 (62Hz)
+];
+const OVERCLOCK_SUB_BARS_B: Array<{ main: number; glide: number; tail?: number }> = [
+  { main: 33, glide: 31 },           // A1 -> G1
+  { main: 36, glide: 38 },           // C2 -> D2 (harmonic lift!)
+  { main: 29, glide: 31 },           // F1 -> G1
+  { main: 28, glide: 31, tail: 35 }, // E1 (41Hz) -> G1 -> B1 (turnaround into Am)
+];
+// Reese mid-bass plays one octave above the sub with smooth portamento glides.
+const OVERCLOCK_REESE_BARS: Array<{ main: number; glide: number; tail?: number }> = [
+  { main: 45, glide: 48 },           // A2 -> C3
+  { main: 43, glide: 47 },           // G2 -> B2
+  { main: 41, glide: 45 },           // F2 -> A2
+  { main: 50, glide: 48, tail: 47 }, // D3 -> C3 -> B2
+];
+const OVERCLOCK_REESE_BARS_B: Array<{ main: number; glide: number; tail?: number }> = [
+  { main: 45, glide: 43 },           // A2 -> G2
+  { main: 48, glide: 50 },           // C3 -> D3
+  { main: 41, glide: 43 },           // F2 -> G2
+  { main: 40, glide: 43, tail: 47 }, // E2 -> G2 -> B2
+];
+const OVERCLOCK_BASS_ROOTS = [45, 43, 41, 38]; // IDLE lobby bass roots (A2 -> G2 -> F2 -> D2)
+// 16th-note humanized hi-hat velocity groove (never a stiff metronome).
+const OVERCLOCK_HAT_VELOCITIES = [
+  0.86, 0.34, 0.72, 0.42,
+  0.94, 0.32, 0.68, 0.46,
+  0.84, 0.35, 0.76, 0.4,
+  0.95, 0.36, 0.72, 0.5,
+];
+// Phase 1 (Ignition) sparse melodic liquid motif (plays on even/odd phrases with air).
+const OVERCLOCK_IGNITION_MOTIF: Array<Record<number, number>> = [
+  { 0: 76, 6: 72, 10: 71 },          // E5 .. C5 .. B4
+  { 0: 74, 6: 71, 10: 67 },          // D5 .. B4 .. G4
+  { 0: 72, 6: 69, 10: 64 },          // C5 .. A4 .. E4
+  { 0: 69, 6: 72, 10: 74 },          // A4 .. C5 .. D5
+];
+const OVERCLOCK_IGNITION_MOTIF_B: Array<Record<number, number>> = [
+  { 0: 76, 6: 74, 10: 72 },          // E5 .. D5 .. C5
+  { 0: 79, 6: 76, 10: 74 },          // G5 .. E5 .. D5 (soaring lift over Cmaj7)
+  { 0: 76, 6: 72, 10: 69 },          // E5 .. C5 .. A4
+  { 0: 74, 6: 71, 10: 76 },          // D5 .. B4 .. E5 (resolves back to Am9)
+];
+// Phase 2 (Escalation) secondary synth counter-arpeggio steps (Cycle A & B).
+const OVERCLOCK_COUNTER_ARP: Array<Record<number, number>> = [
+  { 2: 64, 5: 67, 8: 71, 11: 72, 14: 67 },
+  { 2: 62, 5: 64, 8: 67, 11: 71, 14: 64 },
+  { 2: 60, 5: 64, 8: 69, 11: 72, 14: 64 },
+  { 2: 57, 5: 60, 8: 64, 11: 69, 14: 64 },
+];
+const OVERCLOCK_COUNTER_ARP_B: Array<Record<number, number>> = [
+  { 2: 64, 5: 69, 8: 71, 11: 74, 14: 71 },
+  { 2: 67, 5: 71, 8: 72, 11: 74, 14: 71 },
+  { 2: 64, 5: 69, 8: 72, 11: 76, 14: 72 },
+  { 2: 62, 5: 67, 8: 71, 11: 74, 14: 71 },
+];
+// Phase 3 (Clutch x3) warm, fuller band-limited synth lead melodies (Cycle A + answering Cycle B).
+const OVERCLOCK_CLUTCH_LEAD: Array<Record<number, { from: number; to: number; dur: number }>> = [
+  {
+    0: { from: 71, to: 72, dur: 0.36 },  // B4 -> C5
+    4: { from: 72, to: 76, dur: 0.44 },  // C5 -> E5
+    10: { from: 76, to: 74, dur: 0.3 },  // E5 -> D5
+    13: { from: 74, to: 72, dur: 0.28 }, // D5 -> C5
+  },
+  {
+    0: { from: 72, to: 71, dur: 0.36 },  // C5 -> B4
+    4: { from: 71, to: 74, dur: 0.44 },  // B4 -> D5
+    10: { from: 74, to: 71, dur: 0.3 },  // D5 -> B4
+    13: { from: 71, to: 67, dur: 0.28 }, // B4 -> G4
+  },
+  {
+    0: { from: 67, to: 69, dur: 0.36 },  // G4 -> A4
+    4: { from: 69, to: 72, dur: 0.44 },  // A4 -> C5
+    10: { from: 72, to: 76, dur: 0.3 },  // C5 -> E5
+    13: { from: 76, to: 72, dur: 0.28 }, // E5 -> C5
+  },
+  {
+    0: { from: 72, to: 74, dur: 0.36 },  // C5 -> D5
+    4: { from: 74, to: 72, dur: 0.36 },  // D5 -> C5
+    8: { from: 72, to: 69, dur: 0.34 },  // C5 -> A4
+    12: { from: 69, to: 71, dur: 0.38 }, // A4 -> B4 (resolves into Am9)
+  },
+];
+const OVERCLOCK_CLUTCH_LEAD_B: Array<Record<number, { from: number; to: number; dur: number }>> = [
+  {
+    0: { from: 72, to: 76, dur: 0.38 },  // C5 -> E5
+    5: { from: 76, to: 74, dur: 0.34 },  // E5 -> D5
+    10: { from: 74, to: 72, dur: 0.3 },  // D5 -> C5
+    13: { from: 72, to: 74, dur: 0.28 }, // C5 -> D5
+  },
+  {
+    0: { from: 74, to: 76, dur: 0.36 },  // D5 -> E5
+    4: { from: 76, to: 79, dur: 0.46 },  // E5 -> G5 (euphoric Clutch peak over Cmaj7!)
+    10: { from: 79, to: 76, dur: 0.3 },  // G5 -> E5
+    13: { from: 76, to: 74, dur: 0.28 }, // E5 -> D5
+  },
+  {
+    0: { from: 74, to: 72, dur: 0.36 },  // D5 -> C5
+    4: { from: 72, to: 76, dur: 0.44 },  // C5 -> E5
+    10: { from: 76, to: 74, dur: 0.3 },  // E5 -> D5
+    13: { from: 74, to: 72, dur: 0.28 }, // D5 -> C5
+  },
+  {
+    0: { from: 72, to: 71, dur: 0.36 },  // C5 -> B4
+    4: { from: 71, to: 74, dur: 0.36 },  // B4 -> D5
+    8: { from: 74, to: 76, dur: 0.34 },  // D5 -> E5
+    12: { from: 76, to: 71, dur: 0.36 }, // E5 -> B4 (smooth pull into Am9)
+  },
+];
+
+// Exact 148 BPM milestone steps:
+// step 192 = bar 12 = 19.459s (Phase 2 Escalation)
+// step 428 = 43.378s          (Clean 1-bar / 16-step Build-Up across 43.38s–45.00s)
+// step 444 = exact 45.000s    (Phase 3 Clutch x3 Drop with Impact Crash & Sub Drop!)
+const OVERCLOCK_ESCALATION_STEP = 192;
+const OVERCLOCK_BUILD_START_STEP = 428;
+const OVERCLOCK_CLUTCH_STEP = 444;
+
 const RISER_START_STEP = 92 * STEPS_PER_BEAT; // 43.125s (bar 23 -> bar 24 drop)
 const PRE_DROP_KICK_SKIP_STEP = 95 * STEPS_PER_BEAT;
 const RISER_CLAP_STEPS = new Set([368, 372, 376, 378, 380, 382]);
@@ -94,6 +233,8 @@ const FINALE_START_STEP = 120 * STEPS_PER_BEAT;
 export class BeatSequencer {
   private readonly audio: AudioEngine;
   private theme: ThemeId = 'overdrive';
+  private beatDuration = BEAT_DURATION;
+  private stepDuration = STEP_DURATION;
   private nextStepIndex = 0;
   private trackStartCtxTime = 0;
   private stage: EnergyStage = 'warmup';
@@ -119,6 +260,9 @@ export class BeatSequencer {
   public start(trackStartCtxTime: number, theme: ThemeId = 'overdrive'): void {
     this.stop();
     this.theme = theme;
+    const activeBpm = theme === 'overclock' ? OVERCLOCK_BPM : BPM;
+    this.beatDuration = 60 / activeBpm;
+    this.stepDuration = this.beatDuration / STEPS_PER_BEAT;
     this.trackStartCtxTime = trackStartCtxTime;
     this.nextStepIndex = 0;
     this.stage = 'warmup';
@@ -165,9 +309,9 @@ export class BeatSequencer {
     if (!ctx || ctx.state !== 'running') return;
 
     const lookAhead = 0.2;
-    while (this.trackStartCtxTime + this.nextStepIndex * STEP_DURATION < ctx.currentTime + lookAhead) {
+    while (this.trackStartCtxTime + this.nextStepIndex * this.stepDuration < ctx.currentTime + lookAhead) {
       const step = this.nextStepIndex;
-      const trackTime = step * STEP_DURATION;
+      const trackTime = step * this.stepDuration;
       if (trackTime >= TRACK_DURATION) {
         const finaleWhen = this.trackStartCtxTime + TRACK_DURATION;
         if (finaleWhen >= ctx.currentTime - 0.1) {
@@ -191,6 +335,8 @@ export class BeatSequencer {
 
       if (this.theme === 'winter') {
         this.scheduleWinterStep(step, when, nextStage);
+      } else if (this.theme === 'overclock') {
+        this.scheduleOverclockStep(step, when, nextStage);
       } else {
         this.scheduleOverdriveStep(step, when, nextStage);
       }
@@ -269,6 +415,8 @@ export class BeatSequencer {
 
       if (this.idleTheme === 'winter') {
         this.scheduleIdleWinterStep(step, when);
+      } else if (this.idleTheme === 'overclock') {
+        this.scheduleIdleOverclockStep(step, when);
       } else {
         this.scheduleIdleOverdriveStep(step, when);
       }
@@ -330,6 +478,32 @@ export class BeatSequencer {
     if (stepInBar === 7) {
       this.audio.playIdleWinterChime(when, chord[0], IDLE_BEAT_DURATION * 1.1, 0.042);
     }
+  }
+
+  private scheduleIdleOverclockStep(step: number, when: number): void {
+    const stepInBar = step % 8;
+    const bar = Math.floor(step / 8);
+    const chordIndex = bar % OVERCLOCK_CHORDS.length;
+    const chord = OVERCLOCK_CHORDS[chordIndex];
+    const barDur = IDLE_BEAT_DURATION * 4;
+
+    if (stepInBar === 0) {
+      this.audio.playIdleOverclockPad(when, chord, barDur * 1.03);
+    }
+
+    if (stepInBar === 0 || stepInBar === 5) {
+      const rootMidi = OVERCLOCK_BASS_ROOTS[chordIndex] - 12;
+      this.audio.playIdleOverclockSub(when, rootMidi + (stepInBar === 5 ? 7 : 0), IDLE_BEAT_DURATION * 1.5);
+    }
+
+    const arpNote = chord[ARP_PATTERN[(stepInBar + bar) % ARP_PATTERN.length]];
+    const lift = stepInBar === 3 || stepInBar === 6 ? 12 : 0;
+    this.audio.playIdleOverclockArp(
+      when,
+      arpNote + lift,
+      IDLE_STEP_DURATION * 1.25,
+      stepInBar % 2 === 0 ? 0.048 : 0.032,
+    );
   }
 
   // =========================================================================
@@ -570,6 +744,251 @@ export class BeatSequencer {
     // Warm wide frosted chord pad on every bar downbeat.
     if (stepInBar === 0) {
       this.audio.playChord(when, isClutch ? chord : chord.slice(0, 3), 1.75, isClutch);
+    }
+  }
+
+  // =========================================================================
+  // OVERCLOCK (148 BPM LIQUID-CYBER DNB / BREAKBEAT) GAMEPLAY ARRANGEMENT
+  // =========================================================================
+
+  private scheduleOverclockStep(step: number, when: number, _nextStage: EnergyStage): void {
+    const stepDur = this.stepDuration;
+    const trackTime = step * stepDur;
+    const remainingToEnd = Math.max(0.05, TRACK_DURATION - trackTime);
+    const isClutch = step >= OVERCLOCK_CLUTCH_STEP;
+    const isBuild = step >= OVERCLOCK_BUILD_START_STEP && step < OVERCLOCK_CLUTCH_STEP;
+    const isEscalation = step >= OVERCLOCK_ESCALATION_STEP && step < OVERCLOCK_BUILD_START_STEP;
+
+    // Align Clutch drop cleanly to bar downbeat (step 444 = exact 45.000s -> stepInBar = 0).
+    const localStep = isClutch ? step - OVERCLOCK_CLUTCH_STEP : step;
+    const stepInBar = localStep % 16;
+    const bar = Math.floor(localStep / 16);
+    const chordIndex = bar % OVERCLOCK_CHORDS.length;
+    const phraseIndex = Math.floor(bar / 4);
+    const useCycleB = (isEscalation || isClutch) && phraseIndex % 2 === 1;
+    const prevBar = Math.max(0, bar - 1);
+    const prevChordIndex = prevBar % OVERCLOCK_CHORDS.length;
+    const prevUseCycleB = (isEscalation || isClutch) && Math.floor(prevBar / 4) % 2 === 1;
+
+    const activeChords = useCycleB ? OVERCLOCK_CHORDS_B : OVERCLOCK_CHORDS;
+    const activeSubBars = useCycleB ? OVERCLOCK_SUB_BARS_B : OVERCLOCK_SUB_BARS;
+    const prevSubBars = prevUseCycleB ? OVERCLOCK_SUB_BARS_B : OVERCLOCK_SUB_BARS;
+    const activeReeseBars = useCycleB ? OVERCLOCK_REESE_BARS_B : OVERCLOCK_REESE_BARS;
+    const prevReeseBars = prevUseCycleB ? OVERCLOCK_REESE_BARS_B : OVERCLOCK_REESE_BARS;
+
+    const chord = activeChords[chordIndex];
+    const subBar = activeSubBars[chordIndex];
+    const prevSubBar = prevSubBars[prevChordIndex];
+    const reeseBar = activeReeseBars[chordIndex];
+    const prevReeseBar = prevReeseBars[prevChordIndex];
+    const barDur = this.beatDuration * 4;
+
+    // --- Clean 1-Bar Build-Up (43.38s – 45.00s, 16 steps leading directly into 45.0s drop) ---
+    if (isBuild) {
+      const buildOffset = step - OVERCLOCK_BUILD_START_STEP; // 0..15
+      const buildFrac = buildOffset / 15;
+
+      if (!this.riserTriggered) {
+        this.riserTriggered = true;
+        this.audio.playOverclockBuildSweep(when, 16 * stepDur, 1.0);
+        this.audio.setOverclockFilterProfile(1380, 1460, when, 0.55);
+        this.audio.playOverclockPad(when, OVERCLOCK_CHORDS[0], 16 * stepDur, 1.12);
+      }
+
+      // Kick anchors beat 1 of the build bar, then pulls out completely so the 45.0s sub drop hits hard.
+      if (buildOffset === 0) {
+        this.audio.playOverclockKick(when, 0.94, false);
+      }
+
+      // Classic 1-bar accelerating DnB snare roll: quarters -> 8ths -> tightening 16th roll into 45.0s.
+      const isBuildSnare =
+        buildOffset === 0 ||
+        buildOffset === 4 ||
+        buildOffset === 6 ||
+        buildOffset === 8 ||
+        buildOffset === 10 ||
+        buildOffset >= 11;
+      if (isBuildSnare) {
+        const vel = 0.58 + buildFrac * 0.44;
+        const pitchMul = 0.94 + buildFrac * 0.3;
+        this.audio.playOverclockSnare(when, vel, false, pitchMul);
+      }
+      return;
+    }
+
+    // --- Real Impact Crash + Deep Sub-Bass Drop right at 45.000s (step 444) ---
+    if (step === OVERCLOCK_CLUTCH_STEP) {
+      this.audio.playOverclockImpactCrash(when);
+      this.audio.setOverclockFilterProfile(1240, 1180, when, 0.08);
+    } else if (step === 0) {
+      // Phase 1 (Ignition) warm deep initial filter curve
+      this.audio.setOverclockFilterProfile(370, 780, when, 0.02);
+    } else if (isEscalation && stepInBar === 0) {
+      // Phase 2 (Escalation): gradually open Reese bass & pad filters across 20s–43.4s
+      const escFrac = Math.min(
+        1,
+        (step - OVERCLOCK_ESCALATION_STEP) / (OVERCLOCK_BUILD_START_STEP - OVERCLOCK_ESCALATION_STEP),
+      );
+      const reeseCutoff = 480 + escFrac * 720; // 480 Hz -> 1200 Hz
+      const padCutoff = 840 + escFrac * 380;   // 840 Hz -> 1220 Hz
+      this.audio.setOverclockFilterProfile(reeseCutoff, padCutoff, when, 0.18);
+    }
+
+    // 4-bar snare turnarounds and richer 8-bar percussion fills across Escalation & Clutch.
+    const isFillBar = (isEscalation || isClutch) && bar % 4 === 3;
+    const isMajorFillBar = isEscalation && bar % 8 === 7;
+    const isLateEscalation = isEscalation && bar >= 20;
+
+    // Subtle 4-step mini riser breath on every 8th-bar turnaround in Escalation
+    if (isMajorFillBar && stepInBar === 12) {
+      this.audio.playOverclockBuildSweep(when, 4 * stepDur, 0.42);
+    }
+
+    // --- 1) True 2-Step / Syncopated DnB Kick ---
+    const isMainKick = stepInBar === 0 || stepInBar === 10;
+    const isClutchPickupKick = isClutch && bar % 2 === 1 && stepInBar === 6;
+    const isFillKick = isFillBar && !isMajorFillBar && stepInBar === 14;
+    if (isMainKick && remainingToEnd > 0.12) {
+      this.audio.playOverclockKick(when, stepInBar === 0 ? 1.0 : 0.9, isClutch);
+    } else if (isClutchPickupKick && remainingToEnd > 0.15) {
+      this.audio.playOverclockKick(when, 0.72, true);
+    } else if (isFillKick && remainingToEnd > 0.15) {
+      this.audio.playOverclockKick(when, 0.68, isClutch);
+    }
+
+    // --- 2) Crisp Layered Breakbeat Snares (Beats 2 & 4) + Rolling Ghost Snares + 4/8-Bar Fills ---
+    if (isMajorFillBar && stepInBar >= 10) {
+      // Richer 8-bar percussion/snare turnaround fill (tom-rim cadence + tight snare push)
+      if (stepInBar === 10) {
+        this.audio.playOverclockPercAccent(when, 290, 0.82);
+      } else if (stepInBar === 11) {
+        this.audio.playOverclockPercAccent(when, 235, 0.78);
+      } else if (stepInBar === 12) {
+        this.audio.playOverclockSnare(when, 0.95, false, 1.0);
+      } else if (stepInBar === 13) {
+        this.audio.playOverclockPercAccent(when, 195, 0.85);
+      } else if (stepInBar === 14) {
+        this.audio.playOverclockSnare(when, 0.82, true, 1.06);
+      } else if (stepInBar === 15) {
+        this.audio.playOverclockSnare(when, 0.96, false, 1.1);
+      }
+    } else if (isFillBar && stepInBar >= 11) {
+      // Crisp 4-bar breakbeat turnaround fill
+      if (stepInBar === 11) {
+        this.audio.playOverclockSnare(when, 0.72, true, 1.02);
+      } else if (stepInBar === 12) {
+        this.audio.playOverclockSnare(when, isClutch ? 1.0 : 0.92, false, 1.0);
+      } else if (stepInBar === 13) {
+        this.audio.playOverclockPercAccent(when, 245, 0.76);
+      } else if (stepInBar === 15 && remainingToEnd > 0.12) {
+        this.audio.playOverclockSnare(when, 0.9, false, 1.08);
+      }
+    } else if (stepInBar === 4 || stepInBar === 12) {
+      const snareVel = isClutch ? 1.02 : isEscalation ? 0.94 : 0.84;
+      this.audio.playOverclockSnare(when, snareVel, false, 1.0);
+    } else if (stepInBar === 7 || stepInBar === 9) {
+      // Authentic low-velocity DnB ghost snares create rolling breakbeat shuffle
+      const ghostVel = isClutch ? 0.95 : isEscalation ? 0.82 : 0.66;
+      this.audio.playOverclockSnare(when, ghostVel, true, stepInBar === 9 ? 1.05 : 0.98);
+    } else if ((isEscalation || isClutch) && bar % 2 === 1 && stepInBar === 15 && remainingToEnd > 0.12) {
+      this.audio.playOverclockSnare(when, isClutch ? 0.86 : 0.7, true, 1.06);
+    }
+
+    // --- 3) 16th-Note Filtered Hi-Hat Groove with Velocity Accents + Escalation Top-Hats ---
+    const hatVel = OVERCLOCK_HAT_VELOCITIES[stepInBar];
+    const hatScale = isClutch ? 0.92 : isLateEscalation ? 0.9 : isEscalation ? 0.84 : 0.74;
+    const isOpenHat = (isEscalation || isClutch) && stepInBar === 14 && !isFillBar;
+    this.audio.playOverclockHat(when, hatVel * hatScale, isOpenHat, false);
+
+    // Crisp percussive top-hats layer enters in Escalation (20s–43.4s) & drives Clutch (45s–60s).
+    if ((isEscalation || isClutch) && (stepInBar === 2 || stepInBar === 6 || stepInBar === 10 || stepInBar === 14)) {
+      this.audio.playOverclockHat(when, isClutch ? 0.86 : isLateEscalation ? 0.8 : 0.7, false, true);
+    }
+
+    // --- 4) Deep Sub-Bass (< 90 Hz) + Smoothly Gliding Reese Mid-Bass (tapered cleanly into 60.0s) ---
+    if (stepInBar === 0) {
+      const prevSubNote = prevSubBar.tail ?? prevSubBar.glide;
+      const prevReeseNote = prevReeseBar.tail ?? prevReeseBar.glide;
+      const segDur = Math.min(stepDur * 9.8, remainingToEnd + 0.03);
+      if (remainingToEnd > 0.18) {
+        this.audio.playOverclockSub(when, bar === 0 ? subBar.main : prevSubNote, subBar.main, segDur, isClutch ? 1.02 : 0.94);
+        this.audio.playOverclockReese(
+          when,
+          bar === 0 ? reeseBar.main : prevReeseNote,
+          reeseBar.main,
+          segDur,
+          isClutch ? 1.02 : isEscalation ? 0.94 : 0.76,
+        );
+      }
+    } else if (stepInBar === 10 && remainingToEnd > 0.2) {
+      const segSteps = subBar.tail !== undefined ? 3.8 : 5.8;
+      const segDur = Math.min(stepDur * segSteps, remainingToEnd + 0.03);
+      this.audio.playOverclockSub(when, subBar.main, subBar.glide, segDur, isClutch ? 0.98 : 0.88);
+      this.audio.playOverclockReese(
+        when,
+        reeseBar.main,
+        reeseBar.glide,
+        segDur,
+        isClutch ? 0.98 : isEscalation ? 0.9 : 0.72,
+      );
+    } else if (stepInBar === 14 && subBar.tail !== undefined && reeseBar.tail !== undefined && remainingToEnd > 0.18) {
+      const segDur = Math.min(stepDur * 1.9, remainingToEnd + 0.02);
+      this.audio.playOverclockSub(when, subBar.glide, subBar.tail, segDur, isClutch ? 0.94 : 0.82);
+      this.audio.playOverclockReese(when, reeseBar.glide, reeseBar.tail, segDur, isClutch ? 0.9 : 0.78);
+    }
+
+    // --- 5) Atmospheric Dark Stereo Pad Bed (Sidechain-Ducked on Kick & Snare) ---
+    if (stepInBar === 0 && remainingToEnd > 0.25) {
+      const padNotes = isClutch ? chord : chord.slice(0, 4);
+      const padIntensity = isClutch ? 1.08 : isLateEscalation ? 1.0 : isEscalation ? 0.94 : 0.84;
+      const padDur = Math.min(barDur * 1.04, remainingToEnd + 0.06);
+      this.audio.playOverclockPad(when, padNotes, padDur, padIntensity);
+    }
+
+    // --- 6) Phase-Specific Melodic Layers ---
+    if (!isEscalation && !isClutch) {
+      // Phase 1 (Ignition, 0s–19.46s): sparse atmospheric liquid motif on alternating bars
+      if (bar >= 2 && bar % 2 === 0) {
+        const motifMidi = OVERCLOCK_IGNITION_MOTIF[chordIndex][stepInBar];
+        if (motifMidi !== undefined) {
+          this.audio.playOverclockPluck(when, motifMidi, stepDur * 3.2, 0.056);
+        }
+      }
+    } else if (isEscalation) {
+      // Phase 2 (Escalation, 19.46s–43.38s): evolving Cycle A/B counter-arpeggio + melodic motif answers
+      const counterPool = useCycleB ? OVERCLOCK_COUNTER_ARP_B : OVERCLOCK_COUNTER_ARP;
+      const counterMidi = counterPool[chordIndex][stepInBar];
+      if (counterMidi !== undefined) {
+        this.audio.playOverclockPluck(
+          when,
+          counterMidi,
+          stepDur * 2.1,
+          isLateEscalation ? 0.056 : 0.05,
+        );
+      }
+      if (bar % 2 === 1) {
+        const motifPool = useCycleB ? OVERCLOCK_IGNITION_MOTIF_B : OVERCLOCK_IGNITION_MOTIF;
+        const motifMidi = motifPool[chordIndex][stepInBar];
+        if (motifMidi !== undefined) {
+          this.audio.playOverclockPluck(when, motifMidi, stepDur * 2.8, 0.06);
+        }
+      }
+      // Late Escalation momentum accent: subtle warm octave shimmer on the & of beat 4
+      if (isLateEscalation && bar % 2 === 0 && stepInBar === 14) {
+        this.audio.playOverclockPluck(when, chord[2] + 12, stepDur * 2.4, 0.044);
+      }
+    } else {
+      // Phase 3 (Clutch x3 Drop, 45s–60s): warm, fuller band-limited poly-lead (no thin/buzzy counter-arp!)
+      if (remainingToEnd >= 0.25) {
+        const leadPool = useCycleB ? OVERCLOCK_CLUTCH_LEAD_B : OVERCLOCK_CLUTCH_LEAD;
+        const leadEvent = leadPool[chordIndex][stepInBar];
+        if (leadEvent) {
+          const leadDur = Math.min(leadEvent.dur, remainingToEnd - 0.04);
+          if (leadDur > 0.08) {
+            this.audio.playOverclockLead(when, leadEvent.from, leadEvent.to, leadDur, 0.086);
+          }
+        }
+      }
     }
   }
 }

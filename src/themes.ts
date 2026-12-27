@@ -1,4 +1,4 @@
-export type ThemeId = 'overdrive' | 'winter';
+export type ThemeId = 'overdrive' | 'winter' | 'overclock';
 
 export interface ThemeCanvasPalette {
   bgStops: [string, string, string];
@@ -8,7 +8,7 @@ export interface ThemeCanvasPalette {
   accentNormal: string;
   accentClutch: string;
   clutchSecondary: string;
-  ambientStyle: 'starfield' | 'snowflakes';
+  ambientStyle: 'starfield' | 'snowflakes' | 'sparks';
   ambientPrimary: string;
   ambientSecondary: string;
   reticlePrimaryNormal: string;
@@ -82,6 +82,7 @@ export interface ThemeConfig {
   editionTag: string;
   tagline: string;
   musicHint: string;
+  bpm: number;
   swatches: [string, string, string];
   cssVars: Record<string, string>;
   canvas: ThemeCanvasPalette;
@@ -97,6 +98,7 @@ export const THEMES: Record<ThemeId, ThemeConfig> = {
     editionTag: 'CLOUD9 EDITION',
     tagline: 'One beat. One parry. Hold the line.',
     musicHint: '128 BPM · 3-ACT SYNTHWAVE MIX',
+    bpm: 128,
     swatches: ['#00AEEF', '#FF3EC9', '#FBBF24'],
     cssVars: {
       '--bg-void': '#050D1A',
@@ -182,8 +184,8 @@ export const THEMES: Record<ThemeId, ThemeConfig> = {
       judgmentColors: {
         PERFECT: '#6CEEFF',
         GREAT: '#C4F7FF',
-        GOOD: '#FBBF24',
-        MISS: '#FF5C7C',
+        GOOD: '#FEF08A',
+        MISS: '#FFC8D4',
       },
       particleColors: {
         PERFECT: ['#F5FAFF', '#72F3FF', '#00AEEF'],
@@ -204,6 +206,7 @@ export const THEMES: Record<ThemeId, ThemeConfig> = {
     editionTag: 'HOLIDAY EDITION',
     tagline: 'Glacial rhythm. Festive precision. Hold the line.',
     musicHint: '128 BPM · CAROL OF THE BELLS SYNTHWAVE',
+    bpm: 128,
     swatches: ['#F43F5E', '#FBBF24', '#E0F2FE'],
     cssVars: {
       '--bg-void': '#06141F',
@@ -289,8 +292,8 @@ export const THEMES: Record<ThemeId, ThemeConfig> = {
       judgmentColors: {
         PERFECT: '#E0F2FE',
         GREAT: '#FBBF24',
-        GOOD: '#FDE68A',
-        MISS: '#FB7185',
+        GOOD: '#FEF08A',
+        MISS: '#FFD2DC',
       },
       particleColors: {
         PERFECT: ['#FFFFFF', '#E0F2FE', '#FBBF24', '#F43F5E'],
@@ -304,14 +307,122 @@ export const THEMES: Record<ThemeId, ThemeConfig> = {
       resultDimOverlay: 'rgba(4, 14, 23, 0.7)',
     },
   },
+  overclock: {
+    id: 'overclock',
+    name: 'OVERCLOCK',
+    shortName: 'OVERCLOCK',
+    editionTag: '148 BPM BREAKBEAT',
+    tagline: 'Redline tempo. Electric breakbeat. Hold the line.',
+    musicHint: '148 BPM · BREAKBEAT DNB SYNTHWAVE',
+    bpm: 148,
+    swatches: ['#F59E0B', '#A855F7', '#F8FAFC'],
+    cssVars: {
+      '--bg-void': '#0A0714',
+      '--bg-panel': 'rgba(10, 7, 20, 0.9)',
+      '--bg-panel-solid': '#0F0A1D',
+      '--bg-elevated': 'rgba(20, 12, 36, 0.88)',
+      '--accent': '#F59E0B',
+      '--accent-bright': '#FDE68A',
+      '--accent-dim': 'rgba(245, 158, 11, 0.2)',
+      '--accent-border': 'rgba(245, 158, 11, 0.56)',
+      '--clutch': '#A855F7',
+      '--clutch-gold': '#F59E0B',
+      '--text-primary': '#F8FAFC',
+      '--text-secondary': 'rgba(241, 245, 249, 0.82)',
+      '--text-muted': 'rgba(203, 213, 225, 0.62)',
+      '--border-subtle': 'rgba(168, 85, 247, 0.26)',
+      '--border-strong': 'rgba(245, 158, 11, 0.72)',
+      '--danger': '#FB7185',
+      '--pro-bar': '#F8FAFC',
+      '--cta-text': '#120A02',
+      '--cta-bg': 'linear-gradient(108deg, #D97706 0%, #F59E0B 52%, #A855F7 100%)',
+      '--cta-glow': 'rgba(245, 158, 11, 0.44)',
+      '--scanline': 'rgba(168, 85, 247, 0.04)',
+      '--grid-line': 'rgba(245, 158, 11, 0.05)',
+    },
+    canvas: {
+      bgStops: ['#0A0714', '#080511', '#160B29'],
+      bgClutchStops: ['#1B0928', '#0C0618', '#24120B'],
+      haloNormal: ['rgba(245, 158, 11, 0.18)', 'rgba(168, 85, 247, 0.1)', 'rgba(10, 7, 20, 0)'],
+      haloClutch: ['rgba(168, 85, 247, 0.28)', 'rgba(245, 158, 11, 0.14)', 'rgba(10, 7, 20, 0)'],
+      accentNormal: '#F59E0B',
+      accentClutch: '#A855F7',
+      clutchSecondary: '#F59E0B',
+      ambientStyle: 'sparks',
+      ambientPrimary: '#F59E0B',
+      ambientSecondary: '#A855F7',
+      reticlePrimaryNormal: 'rgba(245, 158, 11, 0.3)',
+      reticleSecondaryNormal: 'rgba(168, 85, 247, 0.18)',
+      reticlePrimaryClutch: 'rgba(168, 85, 247, 0.38)',
+      reticleSecondaryClutch: 'rgba(245, 158, 11, 0.2)',
+      beatRingNormal: '#FBBF24',
+      beatRingClutch: '#C084FC',
+      laneIdleStops: ['rgba(245, 158, 11, 0.58)', 'rgba(168, 85, 247, 0.24)', 'rgba(168, 85, 247, 0.04)'],
+      laneChargeNormal: ['rgba(248, 250, 252, 0.96)', 'rgba(245, 158, 11, 0.84)', 'rgba(168, 85, 247, 0.16)'],
+      laneChargeClutch: ['rgba(248, 250, 252, 0.98)', 'rgba(168, 85, 247, 0.86)', 'rgba(245, 158, 11, 0.22)'],
+      parryRingNormal: 'rgba(245, 158, 11, 0.94)',
+      parryRingClutch: 'rgba(192, 132, 252, 0.98)',
+      eqPrimaryNormal: 'rgba(245, 158, 11, 0.8)',
+      eqPrimaryClutch: 'rgba(168, 85, 247, 0.86)',
+      eqSecondary: 'rgba(248, 250, 252, 0.62)',
+      turbineNormal: 'rgba(245, 158, 11, 0.86)',
+      turbineClutch: 'rgba(192, 132, 252, 0.92)',
+      innerGeoNormal: 'rgba(248, 250, 252, 0.72)',
+      innerGeoClutch: 'rgba(253, 230, 138, 0.88)',
+      coreStopsNormal: ['#FEF3C7', '#F59E0B', '#B45309', '#4C1D95'],
+      coreStopsClutch: ['#F3E8FF', '#C084FC', '#7E22CE', '#78350F'],
+      coreRim: 'rgba(248, 250, 252, 0.8)',
+      comboGlow: '#F59E0B',
+      droneTrailNormal: 'rgba(245, 158, 11, 0.82)',
+      droneTrailClutch: 'rgba(168, 85, 247, 0.88)',
+      droneFillNormal: ['#F8FAFC', '#FDE68A', '#F59E0B'],
+      droneFillClutch: ['#F8FAFC', '#E9D5FF', '#A855F7'],
+      droneChevronNormal: '#4C1D95',
+      droneChevronClutch: '#F59E0B',
+      droneShieldNormal: 'rgba(253, 230, 138, 0.74)',
+      droneShieldClutch: 'rgba(216, 180, 254, 0.82)',
+      droneFlameNormal: '#A855F7',
+      droneFlameClutch: '#F59E0B',
+      noteNormal: '#A855F7',
+      noteClutch: '#F59E0B',
+      noteTailNormal: 'rgba(168, 85, 247, 0.72)',
+      noteTailClutch: 'rgba(245, 158, 11, 0.8)',
+      noteDoubleRing: 'rgba(248, 250, 252, 0.92)',
+      noteSweetSpot: '#F8FAFC',
+      noteSweetGlow: '#F59E0B',
+      shockwaveNormal: '#FDE68A',
+      shockwaveClutch: '#D8B4FE',
+      arcPrimary: '#F8FAFC',
+      arcGlow: '#F59E0B',
+      arcSecondaryNormal: '#A855F7',
+      arcSecondaryClutch: '#F59E0B',
+      goodArc: '#F59E0B',
+      judgmentColors: {
+        PERFECT: '#FFFFFF',
+        GREAT: '#E9D5FF',
+        GOOD: '#FEF08A',
+        MISS: '#FFD1DC',
+      },
+      particleColors: {
+        PERFECT: ['#F8FAFC', '#FDE68A', '#F59E0B', '#A855F7'],
+        GREAT: ['#F8FAFC', '#D8B4FE', '#A855F7'],
+        GOOD: ['#F59E0B', '#FDE68A'],
+        MISS: ['#FB7185', '#F43F5E'],
+      },
+      particleShape: 'spark',
+      countdownGo: '#F59E0B',
+      countdownNum: '#F8FAFC',
+      resultDimOverlay: 'rgba(8, 5, 16, 0.7)',
+    },
+  },
 };
 
-export const THEME_LIST: ThemeConfig[] = [THEMES.overdrive, THEMES.winter];
+export const THEME_LIST: ThemeConfig[] = [THEMES.overdrive, THEMES.winter, THEMES.overclock];
 
 export function readStoredTheme(): ThemeId {
   try {
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (raw === 'overdrive' || raw === 'winter') return raw;
+    if (raw === 'overdrive' || raw === 'winter' || raw === 'overclock') return raw;
   } catch (error) {
     console.error('Unable to read stored theme.', error);
   }

@@ -1,6 +1,6 @@
 <component name="ProjectRunConfigurationManager">
   <configuration default="false" name="Lint and Typecheck" type="js.build_tools.npm">
-    <package-json value="$PROJECT_DIR$/skycore-clutch/package.json" />
+    <package-json value="$PROJECT_DIR$/package.json" />
     <command value="run" />
     <scripts>
       <script value="lint" />

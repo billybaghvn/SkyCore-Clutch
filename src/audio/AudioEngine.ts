@@ -11,9 +11,11 @@ const SFX_BUS_GAIN = 0.48;
 const IDLE_BUS_TARGET_GAIN = 0.38;
 
 const BEAT_SEC = 60 / 128;
+const OVERCLOCK_BEAT_SEC = 60 / 148;
 const IDLE_BEAT_SEC = 60 / 88;
 const OVERDRIVE_PHRASE_ROOTS = [57, 53, 60, 55]; // Am7, Fmaj7, Cmaj7, G7
 const WINTER_PHRASE_ROOTS = [57, 55, 53, 52];    // Am, G, F, E (Carol of the Bells)
+const OVERCLOCK_PHRASE_ROOTS = [57, 55, 53, 50]; // Am, G, F, Dm (148 BPM liquid-cyber DnB)
 
 function midiToHz(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -27,6 +29,13 @@ interface GameplayBusChain {
   bellFilter: BiquadFilterNode;
   padFilter: BiquadFilterNode;
   delaySend: GainNode;
+  // Dedicated 148 BPM Overclock liquid-cyber DnB buses (isolated from Overdrive & Winter)
+  overclockSubBus: GainNode;
+  overclockReeseFilter: BiquadFilterNode;
+  overclockPadFilter: BiquadFilterNode;
+  overclockPadDuck: GainNode;
+  overclockLeadFilter: BiquadFilterNode;
+  overclockDelaySend: GainNode;
 }
 
 export class AudioEngine {
@@ -42,6 +51,9 @@ export class AudioEngine {
   private idleOverdriveDelaySend: GainNode | null = null;
   private idleWinterGain: GainNode | null = null;
   private idleWinterDelaySend: GainNode | null = null;
+  private idleOverclockGain: GainNode | null = null;
+  private idleOverclockArpFilter: BiquadFilterNode | null = null;
+  private idleOverclockDelaySend: GainNode | null = null;
 
   private noiseBuffer: AudioBuffer | null = null;
   private startTime = 0;
@@ -204,7 +216,118 @@ export class AudioEngine {
     padFilter.connect(root);
     padFilter.connect(delaySend);
 
-    return { root, bassFilter, arpFilter, leadFilter, bellFilter, padFilter, delaySend };
+    // --- Dedicated 148 BPM Overclock Liquid-Cyber DnB Sub-Chain ---
+    // 148 BPM-synced damped stereo ping-pong delay for Overclock pads, arps & leads.
+    const overclockDelaySend = ctx.createGain();
+    overclockDelaySend.gain.value = 0.28;
+
+    const ocDelayL = ctx.createDelay(1.0);
+    ocDelayL.delayTime.value = OVERCLOCK_BEAT_SEC * 0.75; // dotted-eighth at 148 BPM
+    const ocDelayR = ctx.createDelay(1.0);
+    ocDelayR.delayTime.value = OVERCLOCK_BEAT_SEC * 1.0;  // quarter at 148 BPM
+
+    const ocDampL = ctx.createBiquadFilter();
+    ocDampL.type = 'lowpass';
+    ocDampL.frequency.value = 1750;
+    ocDampL.Q.value = 0.6;
+    const ocDampR = ctx.createBiquadFilter();
+    ocDampR.type = 'lowpass';
+    ocDampR.frequency.value = 1550;
+    ocDampR.Q.value = 0.6;
+
+    const ocFbL = ctx.createGain();
+    ocFbL.gain.value = 0.28;
+    const ocFbR = ctx.createGain();
+    ocFbR.gain.value = 0.28;
+
+    const ocMerger = ctx.createChannelMerger(2);
+    const ocReturn = ctx.createGain();
+    ocReturn.gain.value = 0.48;
+
+    overclockDelaySend.connect(ocDelayL);
+    overclockDelaySend.connect(ocDelayR);
+    ocDelayL.connect(ocDampL);
+    ocDelayR.connect(ocDampR);
+    ocDampL.connect(ocFbL);
+    ocFbL.connect(ocDelayR);
+    ocDampR.connect(ocFbR);
+    ocFbR.connect(ocDelayL);
+    ocDampL.connect(ocMerger, 0, 0);
+    ocDampR.connect(ocMerger, 0, 1);
+    ocMerger.connect(ocReturn);
+    ocReturn.connect(root);
+
+    // Pure warm sub-bass bus locked strictly under ~95 Hz (clean 32 Hz sub-rumble cut).
+    const ocSubHp = ctx.createBiquadFilter();
+    ocSubHp.type = 'highpass';
+    ocSubHp.frequency.value = 32;
+    ocSubHp.Q.value = 0.7;
+    ocSubHp.connect(root);
+
+    const ocSubLp = ctx.createBiquadFilter();
+    ocSubLp.type = 'lowpass';
+    ocSubLp.frequency.value = 98;
+    ocSubLp.Q.value = 0.65;
+    ocSubLp.connect(ocSubHp);
+
+    const overclockSubBus = ctx.createGain();
+    overclockSubBus.gain.value = 1.0;
+    overclockSubBus.connect(ocSubLp);
+
+    // Detuned Reese mid-bass bus (high-passed at 95 Hz so it never muddies the sub).
+    const ocReeseHp = ctx.createBiquadFilter();
+    ocReeseHp.type = 'highpass';
+    ocReeseHp.frequency.value = 95;
+    ocReeseHp.Q.value = 0.7;
+    ocReeseHp.connect(root);
+
+    const overclockReeseFilter = ctx.createBiquadFilter();
+    overclockReeseFilter.type = 'lowpass';
+    overclockReeseFilter.frequency.value = 380;
+    overclockReeseFilter.Q.value = 1.35;
+    overclockReeseFilter.connect(ocReeseHp);
+
+    // Atmospheric dark pad bed with sidechain ducking node.
+    const overclockPadDuck = ctx.createGain();
+    overclockPadDuck.gain.value = 1.0;
+    overclockPadDuck.connect(root);
+    overclockPadDuck.connect(overclockDelaySend);
+
+    const overclockPadFilter = ctx.createBiquadFilter();
+    overclockPadFilter.type = 'lowpass';
+    overclockPadFilter.frequency.value = 840;
+    overclockPadFilter.Q.value = 0.6;
+    overclockPadFilter.connect(overclockPadDuck);
+
+    // Warm band-limited liquid-cyber lead bus (high-passed at 220 Hz to protect sub, capped under 1680 Hz).
+    const ocLeadHp = ctx.createBiquadFilter();
+    ocLeadHp.type = 'highpass';
+    ocLeadHp.frequency.value = 220;
+    ocLeadHp.Q.value = 0.65;
+    ocLeadHp.connect(root);
+    ocLeadHp.connect(overclockDelaySend);
+
+    const overclockLeadFilter = ctx.createBiquadFilter();
+    overclockLeadFilter.type = 'lowpass';
+    overclockLeadFilter.frequency.value = 1680;
+    overclockLeadFilter.Q.value = 0.65;
+    overclockLeadFilter.connect(ocLeadHp);
+
+    return {
+      root,
+      bassFilter,
+      arpFilter,
+      leadFilter,
+      bellFilter,
+      padFilter,
+      delaySend,
+      overclockSubBus,
+      overclockReeseFilter,
+      overclockPadFilter,
+      overclockPadDuck,
+      overclockLeadFilter,
+      overclockDelaySend,
+    };
   }
 
   private setupIdleBuses(ctx: AudioContext, destination: AudioNode): void {
@@ -308,6 +431,60 @@ export class AudioEngine {
 
     this.idleWinterGain = idleWinterGain;
     this.idleWinterDelaySend = wDelaySend;
+
+    // --- Overclock IDLE Bus (warm dark amber-violet breakbeat lounge, low-passed) ---
+    const idleOverclockGain = ctx.createGain();
+    idleOverclockGain.gain.value = 0;
+
+    const idleOverclockTone = ctx.createBiquadFilter();
+    idleOverclockTone.type = 'lowpass';
+    idleOverclockTone.frequency.value = 1280;
+    idleOverclockTone.Q.value = 0.6;
+    idleOverclockGain.connect(idleOverclockTone);
+    idleOverclockTone.connect(destination);
+
+    const idleOverclockArpFilter = ctx.createBiquadFilter();
+    idleOverclockArpFilter.type = 'lowpass';
+    idleOverclockArpFilter.frequency.value = 1040;
+    idleOverclockArpFilter.Q.value = 0.75;
+    idleOverclockArpFilter.connect(idleOverclockGain);
+
+    const ocDelaySend = ctx.createGain();
+    ocDelaySend.gain.value = 0.36;
+    const ocDelayL = ctx.createDelay(1.2);
+    ocDelayL.delayTime.value = IDLE_BEAT_SEC * 0.5;
+    const ocDelayR = ctx.createDelay(1.2);
+    ocDelayR.delayTime.value = IDLE_BEAT_SEC * 0.75;
+    const ocDampL = ctx.createBiquadFilter();
+    ocDampL.type = 'lowpass';
+    ocDampL.frequency.value = 1100;
+    const ocDampR = ctx.createBiquadFilter();
+    ocDampR.type = 'lowpass';
+    ocDampR.frequency.value = 980;
+    const ocFbL = ctx.createGain();
+    ocFbL.gain.value = 0.28;
+    const ocFbR = ctx.createGain();
+    ocFbR.gain.value = 0.28;
+    const ocMerger = ctx.createChannelMerger(2);
+    const ocReturn = ctx.createGain();
+    ocReturn.gain.value = 0.54;
+
+    ocDelaySend.connect(ocDelayL);
+    ocDelaySend.connect(ocDelayR);
+    ocDelayL.connect(ocDampL);
+    ocDelayR.connect(ocDampR);
+    ocDampL.connect(ocFbL);
+    ocFbL.connect(ocDelayR);
+    ocDampR.connect(ocFbR);
+    ocFbR.connect(ocDelayL);
+    ocDampL.connect(ocMerger, 0, 0);
+    ocDampR.connect(ocMerger, 0, 1);
+    ocMerger.connect(ocReturn);
+    ocReturn.connect(idleOverclockGain);
+
+    this.idleOverclockGain = idleOverclockGain;
+    this.idleOverclockArpFilter = idleOverclockArpFilter;
+    this.idleOverclockDelaySend = ocDelaySend;
   }
 
   /** Cleanly detaches any in-flight gameplay notes/delay tails and installs a fresh gameplay bus. */
@@ -324,6 +501,17 @@ export class AudioEngine {
       }
     }
     this.gameplay = this.createGameplayChain(this.ctx, this.musicGain);
+  }
+
+  /** Smoothly fades out the active gameplay bus so resolving finale tails melt cleanly into IDLE BGM. */
+  public fadeOutGameplay(startWhen: number, durationSec: number): void {
+    if (!this.ctx || !this.gameplay) return;
+    const gain = this.gameplay.root.gain;
+    const dur = Math.max(0.15, durationSec);
+    gain.cancelScheduledValues(startWhen);
+    gain.setValueAtTime(1.0, startWhen);
+    gain.exponentialRampToValueAtTime(0.0008, startWhen + dur);
+    gain.linearRampToValueAtTime(0, startWhen + dur + 0.05);
   }
 
   public async ensureRunning(): Promise<AudioContext> {
@@ -402,11 +590,12 @@ export class AudioEngine {
 
   /** Smoothly crossfade IDLE BGM buses (300-400ms on theme switch, 400ms fade-in, 150ms fade-out). */
   public setIdleMix(activeTheme: ThemeId | null, fadeSec = 0.35): void {
-    if (!this.ctx || !this.idleOverdriveGain || !this.idleWinterGain) return;
+    if (!this.ctx || !this.idleOverdriveGain || !this.idleWinterGain || !this.idleOverclockGain) return;
     const now = this.ctx.currentTime;
     const dur = Math.max(0.02, fadeSec);
     const odTarget = activeTheme === 'overdrive' ? IDLE_BUS_TARGET_GAIN : 0;
     const wTarget = activeTheme === 'winter' ? IDLE_BUS_TARGET_GAIN : 0;
+    const ocTarget = activeTheme === 'overclock' ? IDLE_BUS_TARGET_GAIN : 0;
 
     const odParam = this.idleOverdriveGain.gain;
     odParam.cancelScheduledValues(now);
@@ -417,6 +606,11 @@ export class AudioEngine {
     wParam.cancelScheduledValues(now);
     wParam.setValueAtTime(wParam.value, now);
     wParam.linearRampToValueAtTime(wTarget, now + dur);
+
+    const ocParam = this.idleOverclockGain.gain;
+    ocParam.cancelScheduledValues(now);
+    ocParam.setValueAtTime(ocParam.value, now);
+    ocParam.linearRampToValueAtTime(ocTarget, now + dur);
   }
 
   public async startTrack(): Promise<number> {
@@ -611,6 +805,87 @@ export class AudioEngine {
     overtone.stop(when + duration * 0.5 + 0.03);
   }
 
+  public playIdleOverclockPad(when: number, midiNotes: number[], duration: number): void {
+    if (!this.ctx || !this.idleOverclockGain) return;
+    for (const midiNote of midiNotes) {
+      const freq = midiToHz(midiNote);
+      const oscA = this.ctx.createOscillator();
+      const oscB = this.ctx.createOscillator();
+      const sawTrim = this.ctx.createGain();
+      const gain = this.ctx.createGain();
+
+      oscA.type = 'triangle';
+      oscA.frequency.setValueAtTime(freq, when);
+      oscB.type = 'sawtooth';
+      oscB.frequency.setValueAtTime(freq * 1.004, when);
+      sawTrim.gain.value = 0.22;
+
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.linearRampToValueAtTime(0.048, when + Math.min(0.4, duration * 0.22));
+      gain.gain.setValueAtTime(0.042, when + duration * 0.68);
+      gain.gain.exponentialRampToValueAtTime(0.0008, when + duration);
+
+      oscA.connect(gain);
+      oscB.connect(sawTrim);
+      sawTrim.connect(gain);
+      gain.connect(this.idleOverclockGain);
+
+      oscA.start(when);
+      oscB.start(when);
+      oscA.stop(when + duration + 0.05);
+      oscB.stop(when + duration + 0.05);
+    }
+  }
+
+  public playIdleOverclockSub(when: number, midiNote: number, duration: number): void {
+    if (!this.ctx || !this.idleOverclockGain) return;
+    const freq = midiToHz(midiNote);
+    const sub = this.ctx.createOscillator();
+    const reese = this.ctx.createOscillator();
+    const reeseTrim = this.ctx.createGain();
+    const gain = this.ctx.createGain();
+
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(freq, when);
+    reese.type = 'triangle';
+    reese.frequency.setValueAtTime(freq * 2.005, when);
+    reeseTrim.gain.value = 0.26;
+
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(0.17, when + 0.04);
+    gain.gain.linearRampToValueAtTime(0.11, when + duration * 0.6);
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + duration);
+
+    sub.connect(gain);
+    reese.connect(reeseTrim);
+    reeseTrim.connect(gain);
+    gain.connect(this.idleOverclockGain);
+
+    sub.start(when);
+    reese.start(when);
+    sub.stop(when + duration + 0.04);
+    reese.stop(when + duration + 0.04);
+  }
+
+  public playIdleOverclockArp(when: number, midiNote: number, duration: number, volume = 0.05): void {
+    if (!this.ctx || !this.idleOverclockArpFilter || !this.idleOverclockDelaySend) return;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(midiToHz(midiNote), when);
+
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(volume, when + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + duration);
+
+    osc.connect(gain);
+    gain.connect(this.idleOverclockArpFilter);
+    gain.connect(this.idleOverclockDelaySend);
+
+    osc.start(when);
+    osc.stop(when + duration + 0.03);
+  }
+
   // =========================================================================
   // GAMEPLAY SYNTH VOICES (Warm, punchy, de-harshed across all 3 acts)
   // =========================================================================
@@ -618,8 +893,12 @@ export class AudioEngine {
   /** Clean A-minor triad cue routed to SFX bus so it blends smoothly into Bar 0. */
   public playStartCue(when: number, theme: ThemeId = 'overdrive'): void {
     if (!this.ctx || !this.sfxGain) return;
-    const notes = theme === 'winter' ? [72, 71, 72, 69] : [69, 72, 76];
-    const spacing = theme === 'winter' ? 0.068 : 0.075;
+    const notes = theme === 'winter'
+      ? [72, 71, 72, 69]
+      : theme === 'overclock'
+        ? [69, 72, 74, 76]
+        : [69, 72, 76];
+    const spacing = theme === 'winter' ? 0.068 : theme === 'overclock' ? 0.056 : 0.075;
     for (const [index, midiNote] of notes.entries()) {
       const start = when + index * spacing;
       const frequency = midiToHz(midiNote);
@@ -777,6 +1056,614 @@ export class AudioEngine {
     bodyGain.connect(this.gameplay.root);
     body.start(when);
     body.stop(when + 0.135);
+  }
+
+  /** Crisp, warm-bodied DnB / breakbeat snare for the 148 BPM Overclock arrangement. */
+  public playBreakSnare(when: number, volume = 0.22, ghost = false): void {
+    if (!this.ctx || !this.gameplay || !this.noiseBuffer) return;
+    const peak = volume * (ghost ? 0.42 : 1);
+    const dur = ghost ? 0.065 : 0.125;
+
+    const noise = this.ctx.createBufferSource();
+    const bandpass = this.ctx.createBiquadFilter();
+    const nGain = this.ctx.createGain();
+    noise.buffer = this.noiseBuffer;
+    bandpass.type = 'bandpass';
+    bandpass.frequency.value = ghost ? 1900 : 2150;
+    bandpass.Q.value = ghost ? 1.4 : 0.95;
+
+    nGain.gain.setValueAtTime(0.0001, when);
+    nGain.gain.linearRampToValueAtTime(peak * 0.72, when + 0.003);
+    nGain.gain.exponentialRampToValueAtTime(0.001, when + dur);
+
+    noise.connect(bandpass);
+    bandpass.connect(nGain);
+    nGain.connect(this.gameplay.root);
+    noise.start(when);
+    noise.stop(when + dur + 0.015);
+
+    const body = this.ctx.createOscillator();
+    const bGain = this.ctx.createGain();
+    body.type = 'triangle';
+    body.frequency.setValueAtTime(ghost ? 240 : 225, when);
+    body.frequency.exponentialRampToValueAtTime(ghost ? 150 : 128, when + 0.065);
+
+    bGain.gain.setValueAtTime(0.0001, when);
+    bGain.gain.linearRampToValueAtTime(peak * 0.75, when + 0.003);
+    bGain.gain.exponentialRampToValueAtTime(0.001, when + (ghost ? 0.055 : 0.095));
+
+    body.connect(bGain);
+    bGain.connect(this.gameplay.root);
+    body.start(when);
+    body.stop(when + 0.105);
+  }
+
+  // =========================================================================
+  // OVERCLOCK (148 BPM LIQUID-CYBER DNB) DEDICATED SYNTH & PERCUSSION VOICES
+  // =========================================================================
+
+  /** Rhythmic sidechain duck on the Overclock atmospheric pad bed. */
+  public duckOverclockPad(when: number, depth = 0.34, releaseSec = 0.15): void {
+    if (!this.ctx || !this.gameplay) return;
+    const gain = this.gameplay.overclockPadDuck.gain;
+    gain.cancelScheduledValues(when);
+    gain.setValueAtTime(1.0, when);
+    gain.linearRampToValueAtTime(depth, when + 0.008);
+    gain.exponentialRampToValueAtTime(1.0, when + releaseSec);
+  }
+
+  /** Smoothly sweep Overclock Reese bass & pad filters across Escalation & Clutch. */
+  public setOverclockFilterProfile(reeseHz: number, padHz: number, when: number, tc = 0.12): void {
+    if (!this.ctx || !this.gameplay) return;
+    this.gameplay.overclockReeseFilter.frequency.setTargetAtTime(reeseHz, when, tc);
+    this.gameplay.overclockPadFilter.frequency.setTargetAtTime(padHz, when, tc);
+  }
+
+  /** Tight, punchy 148 BPM DnB kick with fast low-end decay and automatic pad sidechain. */
+  public playOverclockKick(when: number, velocity = 1.0, isClutch = false): void {
+    if (!this.ctx || !this.gameplay) return;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(isClutch ? 178 : 162, when);
+    osc.frequency.exponentialRampToValueAtTime(48, when + 0.095);
+
+    const peak = (isClutch ? 0.72 : 0.6) * velocity;
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(peak, when + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.001, when + 0.165);
+
+    osc.connect(gain);
+    gain.connect(this.gameplay.root);
+    osc.start(when);
+    osc.stop(when + 0.175);
+
+    // Warm punch transient (low-mid beater knock) cuts cleanly at 148 BPM.
+    const beater = this.ctx.createOscillator();
+    const beaterGain = this.ctx.createGain();
+    beater.type = 'triangle';
+    beater.frequency.setValueAtTime(260, when);
+    beater.frequency.exponentialRampToValueAtTime(92, when + 0.032);
+    beaterGain.gain.setValueAtTime(0.0001, when);
+    beaterGain.gain.linearRampToValueAtTime((isClutch ? 0.24 : 0.16) * velocity, when + 0.002);
+    beaterGain.gain.exponentialRampToValueAtTime(0.001, when + 0.04);
+    beater.connect(beaterGain);
+    beaterGain.connect(this.gameplay.root);
+    beater.start(when);
+    beater.stop(when + 0.048);
+
+    if (velocity >= 0.7) {
+      this.duckOverclockPad(when, isClutch ? 0.26 : 0.36, 0.145);
+    }
+  }
+
+  /** Layered 2-step DnB snare (punchy 200Hz chest body + crisp filtered crack + ghost mode). */
+  public playOverclockSnare(when: number, velocity = 1.0, ghost = false, pitchMul = 1.0): void {
+    if (!this.ctx || !this.gameplay || !this.noiseBuffer) return;
+    const peak = (ghost ? 0.11 : 0.27) * velocity;
+    const dur = ghost ? 0.052 : 0.125;
+
+    // 1) Crisp mid-range snare rattle
+    const noise = this.ctx.createBufferSource();
+    const bp = this.ctx.createBiquadFilter();
+    const nGain = this.ctx.createGain();
+    noise.buffer = this.noiseBuffer;
+    bp.type = 'bandpass';
+    bp.frequency.value = (ghost ? 2150 : 1950) * pitchMul;
+    bp.Q.value = ghost ? 1.55 : 0.9;
+
+    nGain.gain.setValueAtTime(0.0001, when);
+    nGain.gain.linearRampToValueAtTime(peak * 0.72, when + 0.0025);
+    nGain.gain.exponentialRampToValueAtTime(0.0008, when + dur);
+
+    noise.connect(bp);
+    bp.connect(nGain);
+    nGain.connect(this.gameplay.root);
+    noise.start(when);
+    noise.stop(when + dur + 0.012);
+
+    // 2) Subtle upper-mid snap layer on primary snares (kept warm below 3.4 kHz)
+    if (!ghost) {
+      const snap = this.ctx.createBufferSource();
+      const snapBp = this.ctx.createBiquadFilter();
+      const sGain = this.ctx.createGain();
+      snap.buffer = this.noiseBuffer;
+      snapBp.type = 'bandpass';
+      snapBp.frequency.value = 3150 * pitchMul;
+      snapBp.Q.value = 1.35;
+      sGain.gain.setValueAtTime(0.0001, when);
+      sGain.gain.linearRampToValueAtTime(peak * 0.36, when + 0.002);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, when + 0.068);
+      snap.connect(snapBp);
+      snapBp.connect(sGain);
+      sGain.connect(this.gameplay.root);
+      snap.start(when);
+      snap.stop(when + 0.075);
+    }
+
+    // 3) Punchy 220Hz -> 138Hz drum shell body
+    const body = this.ctx.createOscillator();
+    const bGain = this.ctx.createGain();
+    body.type = 'triangle';
+    body.frequency.setValueAtTime((ghost ? 255 : 235) * pitchMul, when);
+    body.frequency.exponentialRampToValueAtTime((ghost ? 168 : 138) * pitchMul, when + 0.055);
+    bGain.gain.setValueAtTime(0.0001, when);
+    bGain.gain.linearRampToValueAtTime(peak * (ghost ? 0.62 : 0.88), when + 0.0025);
+    bGain.gain.exponentialRampToValueAtTime(0.0008, when + (ghost ? 0.048 : 0.088));
+    body.connect(bGain);
+    bGain.connect(this.gameplay.root);
+    body.start(when);
+    body.stop(when + 0.095);
+
+    if (!ghost && velocity >= 0.72) {
+      this.duckOverclockPad(when, 0.56, 0.1);
+    }
+  }
+
+  /** Rolling 16th-note filtered DnB hi-hat & percussive top-hat groove with velocity shaping. */
+  public playOverclockHat(when: number, velocity: number, open = false, topHat = false): void {
+    if (!this.ctx || !this.gameplay || !this.noiseBuffer) return;
+    const src = this.ctx.createBufferSource();
+    const hp = this.ctx.createBiquadFilter();
+    const bp = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+
+    src.buffer = this.noiseBuffer;
+    hp.type = 'highpass';
+    hp.frequency.value = topHat ? 5800 : 4800;
+    bp.type = 'bandpass';
+    bp.frequency.value = topHat ? 7600 : open ? 6500 : 6100;
+    bp.Q.value = topHat ? 1.8 : 1.25;
+
+    const peak = (topHat ? 0.058 : open ? 0.068 : 0.062) * velocity;
+    const dur = open ? 0.092 : topHat ? 0.026 : 0.036;
+
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(peak, when + 0.0025);
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + dur);
+
+    src.connect(hp);
+    hp.connect(bp);
+    bp.connect(gain);
+    gain.connect(this.gameplay.root);
+    src.start(when);
+    src.stop(when + dur + 0.01);
+  }
+
+  /** Deep warm sine/triangle Sub-Bass locked strictly under ~90 Hz with smooth pitch glide. */
+  public playOverclockSub(
+    when: number,
+    fromMidi: number,
+    toMidi: number,
+    duration: number,
+    velocity = 1.0,
+  ): void {
+    if (!this.ctx || !this.gameplay) return;
+    const startHz = midiToHz(fromMidi);
+    const targetHz = midiToHz(toMidi);
+
+    const sine = this.ctx.createOscillator();
+    const tri = this.ctx.createOscillator();
+    const triTrim = this.ctx.createGain();
+    const gain = this.ctx.createGain();
+
+    sine.type = 'sine';
+    sine.frequency.setValueAtTime(startHz, when);
+    tri.type = 'triangle';
+    tri.frequency.setValueAtTime(startHz, when);
+    triTrim.gain.value = 0.24;
+
+    if (fromMidi !== toMidi) {
+      sine.frequency.exponentialRampToValueAtTime(targetHz, when + Math.min(0.075, duration * 0.35));
+      tri.frequency.exponentialRampToValueAtTime(targetHz, when + Math.min(0.075, duration * 0.35));
+    }
+
+    const peak = 0.34 * velocity;
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(peak, when + 0.012);
+    gain.gain.setValueAtTime(peak * 0.86, when + Math.max(0.03, duration * 0.72));
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + duration);
+
+    sine.connect(gain);
+    tri.connect(triTrim);
+    triTrim.connect(gain);
+    gain.connect(this.gameplay.overclockSubBus);
+
+    sine.start(when);
+    tri.start(when);
+    sine.stop(when + duration + 0.025);
+    tri.stop(when + duration + 0.025);
+  }
+
+  /** Gently detuned, low-pass filtered Reese mid-bass that glides smoothly across the 4-bar progression. */
+  public playOverclockReese(
+    when: number,
+    fromMidi: number,
+    toMidi: number,
+    duration: number,
+    velocity = 1.0,
+  ): void {
+    if (!this.ctx || !this.gameplay) return;
+    const startHz = midiToHz(fromMidi);
+    const targetHz = midiToHz(toMidi);
+    const glideTime = Math.min(0.085, duration * 0.32);
+
+    const oscA = this.ctx.createOscillator();
+    const oscB = this.ctx.createOscillator();
+    const warmTri = this.ctx.createOscillator();
+    const sawGain = this.ctx.createGain();
+    const gain = this.ctx.createGain();
+
+    oscA.type = 'sawtooth';
+    oscB.type = 'sawtooth';
+    warmTri.type = 'triangle';
+
+    // Gentle ±10 cents Reese chorus movement
+    oscA.frequency.setValueAtTime(startHz * 0.9942, when);
+    oscB.frequency.setValueAtTime(startHz * 1.0058, when);
+    warmTri.frequency.setValueAtTime(startHz, when);
+
+    if (fromMidi !== toMidi) {
+      oscA.frequency.exponentialRampToValueAtTime(targetHz * 0.9942, when + glideTime);
+      oscB.frequency.exponentialRampToValueAtTime(targetHz * 1.0058, when + glideTime);
+      warmTri.frequency.exponentialRampToValueAtTime(targetHz, when + glideTime);
+    }
+
+    sawGain.gain.value = 0.42;
+    const peak = 0.165 * velocity;
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(peak, when + 0.018);
+    gain.gain.setValueAtTime(peak * 0.82, when + Math.max(0.04, duration * 0.72));
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + duration);
+
+    oscA.connect(sawGain);
+    oscB.connect(sawGain);
+    sawGain.connect(gain);
+    warmTri.connect(gain);
+    gain.connect(this.gameplay.overclockReeseFilter);
+
+    oscA.start(when);
+    oscB.start(when);
+    warmTri.start(when);
+    oscA.stop(when + duration + 0.03);
+    oscB.stop(when + duration + 0.03);
+    warmTri.stop(when + duration + 0.03);
+  }
+
+  /** Dark detuned stereo pad chord bed (heavily low-passed & sidechain-ducked by kick/snare). */
+  public playOverclockPad(when: number, midiNotes: number[], duration: number, intensity = 1.0): void {
+    if (!this.ctx || !this.gameplay) return;
+    const perNote = 0.032 * intensity;
+    const attack = Math.min(0.28, duration * 0.22);
+
+    for (const [idx, midi] of midiNotes.entries()) {
+      const freq = midiToHz(midi);
+      const tri = this.ctx.createOscillator();
+      const saw = this.ctx.createOscillator();
+      const sawTrim = this.ctx.createGain();
+      const gain = this.ctx.createGain();
+
+      tri.type = 'triangle';
+      tri.frequency.setValueAtTime(freq * (idx % 2 === 0 ? 1.003 : 0.997), when);
+      saw.type = 'sawtooth';
+      saw.frequency.setValueAtTime(freq * (idx % 2 === 0 ? 0.9955 : 1.0045), when);
+      sawTrim.gain.value = 0.24;
+
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.linearRampToValueAtTime(perNote, when + attack);
+      gain.gain.setValueAtTime(perNote * 0.85, when + duration * 0.74);
+      gain.gain.exponentialRampToValueAtTime(0.0008, when + duration);
+
+      tri.connect(gain);
+      saw.connect(sawTrim);
+      sawTrim.connect(gain);
+      gain.connect(this.gameplay.overclockPadFilter);
+
+      tri.start(when);
+      saw.start(when);
+      tri.stop(when + duration + 0.04);
+      saw.stop(when + duration + 0.04);
+    }
+  }
+
+  /** Warm liquid-cyber Rhodes/pluck motif & counter-arpeggio routed to 148 BPM stereo delay. */
+  public playOverclockPluck(when: number, midiNote: number, duration: number, velocity = 0.06): void {
+    if (!this.ctx || !this.gameplay) return;
+    const freq = midiToHz(midiNote);
+    const body = this.ctx.createOscillator();
+    const shimmer = this.ctx.createOscillator();
+    const shimmerTrim = this.ctx.createGain();
+    const voiceFilter = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+
+    body.type = 'triangle';
+    body.frequency.setValueAtTime(freq, when);
+    shimmer.type = 'sine';
+    shimmer.frequency.setValueAtTime(freq * 2, when);
+    shimmerTrim.gain.value = 0.22;
+
+    voiceFilter.type = 'lowpass';
+    voiceFilter.frequency.setValueAtTime(1950, when);
+    voiceFilter.frequency.exponentialRampToValueAtTime(780, when + Math.max(0.08, duration));
+    voiceFilter.Q.value = 0.85;
+
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(velocity, when + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + duration);
+
+    body.connect(voiceFilter);
+    shimmer.connect(shimmerTrim);
+    shimmerTrim.connect(voiceFilter);
+    voiceFilter.connect(gain);
+    gain.connect(this.gameplay.root);
+    gain.connect(this.gameplay.overclockDelaySend);
+
+    body.start(when);
+    shimmer.start(when);
+    body.stop(when + duration + 0.025);
+    shimmer.stop(when + duration + 0.025);
+  }
+
+  /** Short pitched breakbeat percussion/tom fill accent for 4-bar & 8-bar Overclock turnarounds. */
+  public playOverclockPercAccent(when: number, startHz: number, velocity = 0.85): void {
+    if (!this.ctx || !this.gameplay) return;
+    const osc = this.ctx.createOscillator();
+    const lp = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(startHz, when);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(82, startHz * 0.56), when + 0.085);
+
+    lp.type = 'lowpass';
+    lp.frequency.value = 1350;
+    lp.Q.value = 0.8;
+
+    const peak = 0.2 * velocity;
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(peak, when + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + 0.11);
+
+    osc.connect(lp);
+    lp.connect(gain);
+    gain.connect(this.gameplay.root);
+    osc.start(when);
+    osc.stop(when + 0.12);
+
+    if (this.noiseBuffer) {
+      const rim = this.ctx.createBufferSource();
+      const bp = this.ctx.createBiquadFilter();
+      const rGain = this.ctx.createGain();
+      rim.buffer = this.noiseBuffer;
+      bp.type = 'bandpass';
+      bp.frequency.value = 1750;
+      bp.Q.value = 2.0;
+      rGain.gain.setValueAtTime(0.0001, when);
+      rGain.gain.linearRampToValueAtTime(0.075 * velocity, when + 0.002);
+      rGain.gain.exponentialRampToValueAtTime(0.0008, when + 0.032);
+      rim.connect(bp);
+      bp.connect(rGain);
+      rGain.connect(this.gameplay.root);
+      rim.start(when);
+      rim.stop(when + 0.04);
+    }
+  }
+
+  /** Warm, fuller band-limited poly-lead for Overclock Clutch x3 (lush & smooth inside the limiter). */
+  public playOverclockLead(
+    when: number,
+    fromMidi: number,
+    toMidi: number,
+    duration: number,
+    velocity = 0.085,
+  ): void {
+    if (!this.ctx || !this.gameplay) return;
+    const startHz = midiToHz(fromMidi);
+    const targetHz = midiToHz(toMidi);
+    const glide = Math.min(0.045, duration * 0.28);
+
+    const triA = this.ctx.createOscillator();
+    const triB = this.ctx.createOscillator();
+    const subTone = this.ctx.createOscillator();
+    const warmSaw = this.ctx.createOscillator();
+    const triGain = this.ctx.createGain();
+    const subTrim = this.ctx.createGain();
+    const sawTrim = this.ctx.createGain();
+    const voiceFilter = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+
+    triA.type = 'triangle';
+    triB.type = 'triangle';
+    subTone.type = 'sine';
+    warmSaw.type = 'sawtooth';
+
+    // Gentle ±6 cents analog chorus spread on dual warm triangles + solid octave-below sine anchor.
+    triA.frequency.setValueAtTime(startHz * 0.9965, when);
+    triB.frequency.setValueAtTime(startHz * 1.0035, when);
+    subTone.frequency.setValueAtTime(startHz * 0.5, when);
+    warmSaw.frequency.setValueAtTime(startHz * 1.0018, when);
+
+    if (fromMidi !== toMidi) {
+      triA.frequency.exponentialRampToValueAtTime(targetHz * 0.9965, when + glide);
+      triB.frequency.exponentialRampToValueAtTime(targetHz * 1.0035, when + glide);
+      subTone.frequency.exponentialRampToValueAtTime(targetHz * 0.5, when + glide);
+      warmSaw.frequency.exponentialRampToValueAtTime(targetHz * 1.0018, when + glide);
+    }
+
+    triGain.gain.value = 0.58;
+    subTrim.gain.value = 0.38;
+    sawTrim.gain.value = 0.18;
+
+    voiceFilter.type = 'lowpass';
+    voiceFilter.frequency.setValueAtTime(1680, when);
+    voiceFilter.frequency.exponentialRampToValueAtTime(860, when + Math.max(0.14, duration));
+    voiceFilter.Q.value = 0.65;
+
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(velocity, when + 0.014);
+    gain.gain.linearRampToValueAtTime(velocity * 0.78, when + Math.min(0.11, duration * 0.52));
+    gain.gain.exponentialRampToValueAtTime(0.0008, when + duration + 0.04);
+
+    triA.connect(triGain);
+    triB.connect(triGain);
+    triGain.connect(voiceFilter);
+    subTone.connect(subTrim);
+    subTrim.connect(voiceFilter);
+    warmSaw.connect(sawTrim);
+    sawTrim.connect(voiceFilter);
+    voiceFilter.connect(gain);
+    gain.connect(this.gameplay.overclockLeadFilter);
+
+    triA.start(when);
+    triB.start(when);
+    subTone.start(when);
+    warmSaw.start(when);
+    triA.stop(when + duration + 0.07);
+    triB.stop(when + duration + 0.07);
+    subTone.stop(when + duration + 0.07);
+    warmSaw.stop(when + duration + 0.07);
+  }
+
+  /** Clean 1-bar build-up filtered noise sweep + warm rising harmonic lift into the 45s Clutch drop. */
+  public playOverclockBuildSweep(when: number, duration: number, intensity = 1.0): void {
+    if (!this.ctx || !this.gameplay || !this.noiseBuffer) return;
+    const src = this.ctx.createBufferSource();
+    const bp = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    bp.type = 'bandpass';
+    bp.Q.value = 1.55;
+    bp.frequency.setValueAtTime(240, when);
+    bp.frequency.exponentialRampToValueAtTime(3100, when + duration);
+
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(0.175 * intensity, when + duration * 0.94);
+    gain.gain.linearRampToValueAtTime(0.0008, when + duration);
+
+    src.connect(bp);
+    bp.connect(gain);
+    gain.connect(this.gameplay.root);
+    src.start(when);
+    src.stop(when + duration + 0.02);
+
+    // Rising octave + fifth warm tension lift (stays smoothly band-limited under 1850 Hz)
+    for (const [idx, [startMidi, endMidi]] of [[57, 69], [64, 76]].entries()) {
+      const riser = this.ctx.createOscillator();
+      const rFilter = this.ctx.createBiquadFilter();
+      const rGain = this.ctx.createGain();
+      riser.type = 'triangle';
+      riser.frequency.setValueAtTime(midiToHz(startMidi), when);
+      riser.frequency.exponentialRampToValueAtTime(midiToHz(endMidi), when + duration);
+      rFilter.type = 'lowpass';
+      rFilter.frequency.setValueAtTime(760, when);
+      rFilter.frequency.exponentialRampToValueAtTime(1820, when + duration);
+      rGain.gain.setValueAtTime(0.0001, when);
+      rGain.gain.linearRampToValueAtTime((idx === 0 ? 0.062 : 0.036) * intensity, when + duration * 0.92);
+      rGain.gain.linearRampToValueAtTime(0.0008, when + duration);
+
+      riser.connect(rFilter);
+      rFilter.connect(rGain);
+      rGain.connect(this.gameplay.overclockDelaySend);
+      rGain.connect(this.gameplay.root);
+      riser.start(when);
+      riser.stop(when + duration + 0.02);
+    }
+  }
+
+  /** Real impact crash + deep sub-bass drop right at 45.0s for a massive Clutch x3 transition. */
+  public playOverclockImpactCrash(when: number): void {
+    if (!this.ctx || !this.gameplay) return;
+
+    // 1) Deep sub-bass drop boom (128 Hz -> 38 Hz locked in the clean sub bus)
+    const boom = this.ctx.createOscillator();
+    const boomGain = this.ctx.createGain();
+    boom.type = 'sine';
+    boom.frequency.setValueAtTime(128, when);
+    boom.frequency.exponentialRampToValueAtTime(38, when + 0.52);
+    boomGain.gain.setValueAtTime(0.0001, when);
+    boomGain.gain.linearRampToValueAtTime(0.4, when + 0.005);
+    boomGain.gain.exponentialRampToValueAtTime(0.001, when + 0.58);
+    boom.connect(boomGain);
+    boomGain.connect(this.gameplay.overclockSubBus);
+    boom.start(when);
+    boom.stop(when + 0.6);
+
+    // 2) Warm chest-punch low-mid drop transient
+    const punch = this.ctx.createOscillator();
+    const punchGain = this.ctx.createGain();
+    punch.type = 'triangle';
+    punch.frequency.setValueAtTime(248, when);
+    punch.frequency.exponentialRampToValueAtTime(76, when + 0.14);
+    punchGain.gain.setValueAtTime(0.0001, when);
+    punchGain.gain.linearRampToValueAtTime(0.14, when + 0.004);
+    punchGain.gain.exponentialRampToValueAtTime(0.001, when + 0.16);
+    punch.connect(punchGain);
+    punchGain.connect(this.gameplay.root);
+    punch.start(when);
+    punch.stop(when + 0.18);
+
+    // 3) Dual-layer filtered impact cymbal crash wash + soft metallic sheen
+    if (this.noiseBuffer) {
+      const crash = this.ctx.createBufferSource();
+      const hp = this.ctx.createBiquadFilter();
+      const lp = this.ctx.createBiquadFilter();
+      const cGain = this.ctx.createGain();
+      crash.buffer = this.noiseBuffer;
+      crash.loop = true;
+
+      hp.type = 'highpass';
+      hp.frequency.value = 2100;
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(5600, when);
+      lp.frequency.exponentialRampToValueAtTime(1350, when + 1.55);
+
+      cGain.gain.setValueAtTime(0.0001, when);
+      cGain.gain.linearRampToValueAtTime(0.165, when + 0.008);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, when + 1.6);
+
+      crash.connect(hp);
+      hp.connect(lp);
+      lp.connect(cGain);
+      cGain.connect(this.gameplay.root);
+      crash.start(when);
+      crash.stop(when + 1.65);
+    }
+
+    for (const freq of [1920, 2470, 3140]) {
+      const ping = this.ctx.createOscillator();
+      const pGain = this.ctx.createGain();
+      ping.type = 'sine';
+      ping.frequency.setValueAtTime(freq, when);
+      pGain.gain.setValueAtTime(0.0001, when);
+      pGain.gain.linearRampToValueAtTime(0.012, when + 0.005);
+      pGain.gain.exponentialRampToValueAtTime(0.0008, when + 0.32);
+      ping.connect(pGain);
+      pGain.connect(this.gameplay.root);
+      ping.start(when);
+      ping.stop(when + 0.34);
+    }
   }
 
   public playRiser(when: number, duration: number): void {
@@ -1001,9 +1888,86 @@ export class AudioEngine {
   public playFinishStinger(when: number, theme: ThemeId = 'overdrive'): void {
     if (!this.ctx || !this.gameplay) return;
 
+    if (theme === 'overclock') {
+      // Musical release tail at t = 60s (no abrupt heavy bass slam):
+      // soft downbeat anchor, airy warm Am9 decay chord, delicate shimmer tail,
+      // and smooth gameplay bus fade-out into the warm OVERCLOCK IDLE lobby loop.
+      this.playOverclockKick(when, 0.58, false);
+      this.playOverclockSub(when, 33, 33, 1.8, 0.58);
+
+      if (this.noiseBuffer) {
+        const tailWash = this.ctx.createBufferSource();
+        const hp = this.ctx.createBiquadFilter();
+        const lp = this.ctx.createBiquadFilter();
+        const wGain = this.ctx.createGain();
+        tailWash.buffer = this.noiseBuffer;
+        tailWash.loop = true;
+        hp.type = 'highpass';
+        hp.frequency.value = 2400;
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(3600, when);
+        lp.frequency.exponentialRampToValueAtTime(920, when + 1.65);
+        wGain.gain.setValueAtTime(0.0001, when);
+        wGain.gain.linearRampToValueAtTime(0.082, when + 0.012);
+        wGain.gain.exponentialRampToValueAtTime(0.0008, when + 1.7);
+        tailWash.connect(hp);
+        hp.connect(lp);
+        lp.connect(wGain);
+        wGain.connect(this.gameplay.root);
+        tailWash.start(when);
+        tailWash.stop(when + 1.75);
+      }
+
+      const resolutionChord = [57, 60, 64, 67, 71]; // Airy Am9 voicing (keeps low end light & warm)
+      for (const [index, midiNote] of resolutionChord.entries()) {
+        const oscA = this.ctx.createOscillator();
+        const oscB = this.ctx.createOscillator();
+        const filter = this.ctx.createBiquadFilter();
+        const gain = this.ctx.createGain();
+        const freq = midiToHz(midiNote);
+
+        oscA.type = 'triangle';
+        oscB.type = 'sine';
+        oscA.frequency.setValueAtTime(freq * (index % 2 === 0 ? 1.0025 : 0.9975), when);
+        oscB.frequency.setValueAtTime(freq, when);
+
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(1550, when);
+        filter.frequency.exponentialRampToValueAtTime(420, when + 2.45);
+        filter.Q.value = 0.6;
+
+        gain.gain.setValueAtTime(0.0001, when);
+        gain.gain.linearRampToValueAtTime(0.038, when + 0.035);
+        gain.gain.exponentialRampToValueAtTime(0.0008, when + 2.55);
+
+        oscA.connect(filter);
+        oscB.connect(filter);
+        filter.connect(gain);
+        gain.connect(this.gameplay.root);
+        gain.connect(this.gameplay.overclockDelaySend);
+
+        oscA.start(when);
+        oscB.start(when);
+        oscA.stop(when + 2.6);
+        oscB.stop(when + 2.6);
+      }
+
+      // Delicate resolving liquid-cyber shimmer tail (E5 -> B4 -> A4)
+      const shimmerNotes = [76, 71, 69];
+      for (const [idx, midi] of shimmerNotes.entries()) {
+        this.playOverclockPluck(when + 0.08 + idx * 0.15, midi, 0.85, 0.042 - idx * 0.007);
+      }
+
+      // Gently melt out the gameplay bus as the IDLE lobby loop crossfades in.
+      this.fadeOutGameplay(when + 0.65, 2.0);
+      return;
+    }
+
     this.playKick(when, true);
 
-    const finaleNotes = theme === 'winter' ? [45, 57, 60, 64, 69, 72] : [45, 57, 60, 64, 69];
+    const finaleNotes = theme === 'winter'
+      ? [45, 57, 60, 64, 69, 72]
+      : [45, 57, 60, 64, 69];
     for (const [index, midiNote] of finaleNotes.entries()) {
       if (theme === 'winter' && index >= 3) {
         this.playBell(when + (index - 3) * 0.045, midiNote, 1.9, 0.072, true);
@@ -1070,45 +2034,70 @@ export class AudioEngine {
     combo: number,
     theme: ThemeId = 'overdrive',
     trackTime = 0,
+    beatDuration = BEAT_SEC,
   ): void {
     if (!this.ctx || !this.sfxGain) return;
     const now = this.ctx.currentTime;
 
     if (judgment === 'MISS') {
-      const crunch = this.ctx.createOscillator();
-      const crunchFilter = this.ctx.createBiquadFilter();
-      const crunchGain = this.ctx.createGain();
-      crunch.type = 'sawtooth';
-      crunch.frequency.setValueAtTime(290, now);
-      crunch.frequency.exponentialRampToValueAtTime(145, now + 0.14);
-      crunchFilter.type = 'bandpass';
-      crunchFilter.frequency.setValueAtTime(520, now);
-      crunchFilter.Q.value = 1.3;
-      crunchGain.gain.setValueAtTime(0.0001, now);
-      crunchGain.gain.linearRampToValueAtTime(0.26, now + 0.003);
-      crunchGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-      crunch.connect(crunchFilter);
-      crunchFilter.connect(crunchGain);
-      crunchGain.connect(this.sfxGain);
-      crunch.start(now);
-      crunch.stop(now + 0.16);
+      // 1) Weighty low-mid dull thud body so combo breaks are immediately audible in any mix.
+      const thud = this.ctx.createOscillator();
+      const thudFilter = this.ctx.createBiquadFilter();
+      const thudGain = this.ctx.createGain();
+      thud.type = 'triangle';
+      thud.frequency.setValueAtTime(165, now);
+      thud.frequency.exponentialRampToValueAtTime(60, now + 0.155);
+      thudFilter.type = 'lowpass';
+      thudFilter.frequency.value = 380;
+      thudGain.gain.setValueAtTime(0.0001, now);
+      thudGain.gain.linearRampToValueAtTime(0.52, now + 0.003);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.165);
+      thud.connect(thudFilter);
+      thudFilter.connect(thudGain);
+      thudGain.connect(this.sfxGain);
+      thud.start(now);
+      thud.stop(now + 0.175);
 
+      // 2) Muted dissonant error buzz (paired low-passed sawtooths ~1.4 semitones apart).
+      const buzzFilter = this.ctx.createBiquadFilter();
+      const buzzGain = this.ctx.createGain();
+      buzzFilter.type = 'lowpass';
+      buzzFilter.frequency.setValueAtTime(780, now);
+      buzzFilter.frequency.exponentialRampToValueAtTime(320, now + 0.16);
+      buzzFilter.Q.value = 1.1;
+      buzzGain.gain.setValueAtTime(0.0001, now);
+      buzzGain.gain.linearRampToValueAtTime(0.28, now + 0.003);
+      buzzGain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+      buzzFilter.connect(buzzGain);
+      buzzGain.connect(this.sfxGain);
+
+      for (const [startHz, endHz] of [[210, 124], [228, 132]]) {
+        const buzz = this.ctx.createOscillator();
+        buzz.type = 'sawtooth';
+        buzz.frequency.setValueAtTime(startHz, now);
+        buzz.frequency.exponentialRampToValueAtTime(endHz, now + 0.16);
+        buzz.connect(buzzFilter);
+        buzz.start(now);
+        buzz.stop(now + 0.175);
+      }
+
+      // 3) Crisp dry mid-range transient click so miss registers instantaneously.
       if (this.noiseBuffer) {
         const noise = this.ctx.createBufferSource();
         const noiseFilter = this.ctx.createBiquadFilter();
         const noiseGain = this.ctx.createGain();
         noise.buffer = this.noiseBuffer;
         noiseFilter.type = 'bandpass';
-        noiseFilter.frequency.setValueAtTime(680, now);
-        noiseFilter.Q.value = 1.6;
+        noiseFilter.frequency.setValueAtTime(920, now);
+        noiseFilter.Q.value = 1.4;
         noiseGain.gain.setValueAtTime(0.0001, now);
-        noiseGain.gain.linearRampToValueAtTime(0.15, now + 0.003);
-        noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+        noiseGain.gain.linearRampToValueAtTime(0.22, now + 0.002);
+        noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
         noise.connect(noiseFilter);
         noiseFilter.connect(noiseGain);
         noiseGain.connect(this.sfxGain);
         noise.start(now);
-        noise.stop(now + 0.1);
+        noise.stop(now + 0.075);
       }
       return;
     }
@@ -1148,9 +2137,13 @@ export class AudioEngine {
     }
 
     // Cycle cleanly across the active 4-bar phrase root + gentle triad step (no pitch clamp!).
-    const barIndex = Math.floor(Math.max(0, trackTime) / (BEAT_SEC * 4));
+    const barIndex = Math.floor(Math.max(0, trackTime) / (beatDuration * 4));
     const chordIdx = ((barIndex % 4) + 4) % 4;
-    const roots = theme === 'winter' ? WINTER_PHRASE_ROOTS : OVERDRIVE_PHRASE_ROOTS;
+    const roots = theme === 'winter'
+      ? WINTER_PHRASE_ROOTS
+      : theme === 'overclock'
+        ? OVERCLOCK_PHRASE_ROOTS
+        : OVERDRIVE_PHRASE_ROOTS;
     const rootMidi = roots[chordIdx];
     const cycleOffsets = [0, 7, 12, 7];
     const stepOffset = cycleOffsets[Math.max(0, combo) % cycleOffsets.length];
@@ -1206,6 +2199,80 @@ export class AudioEngine {
         frostGain.connect(this.sfxGain);
         frost.start(now);
         frost.stop(now + 0.04);
+      }
+      return;
+    }
+
+    if (theme === 'overclock') {
+      // Snappier upper-mid transient & crisp harmonic pluck cut cleanly through 148 BPM DnB mix.
+      const pluckMidi = rootMidi + (isPerfect ? 12 + (stepOffset === 12 ? 7 : stepOffset) : 7);
+      const pluckHz = midiToHz(pluckMidi) * Math.pow(2, microDetune / 1200);
+
+      // Tight upper-mid transient click (cuts through breakbeat drums without clipping)
+      const snapOsc = this.ctx.createOscillator();
+      const snapGain = this.ctx.createGain();
+      snapOsc.type = 'triangle';
+      snapOsc.frequency.setValueAtTime(isPerfect ? 2850 : 2250, now);
+      snapOsc.frequency.exponentialRampToValueAtTime(isPerfect ? 1220 : 980, now + 0.022);
+      snapGain.gain.setValueAtTime(0.0001, now);
+      snapGain.gain.linearRampToValueAtTime(isPerfect ? 0.145 : 0.1, now + 0.0018);
+      snapGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.026);
+      snapOsc.connect(snapGain);
+      snapGain.connect(this.sfxGain);
+      snapOsc.start(now);
+      snapOsc.stop(now + 0.03);
+
+      if (this.noiseBuffer) {
+        const slash = this.ctx.createBufferSource();
+        const slashFilter = this.ctx.createBiquadFilter();
+        const slashGain = this.ctx.createGain();
+        slash.buffer = this.noiseBuffer;
+        slashFilter.type = 'bandpass';
+        slashFilter.frequency.setValueAtTime(isPerfect ? 3150 : 2550, now);
+        slashFilter.frequency.exponentialRampToValueAtTime(1450, now + 0.032);
+        slashFilter.Q.value = 1.5;
+        slashGain.gain.setValueAtTime(0.0001, now);
+        slashGain.gain.linearRampToValueAtTime(isPerfect ? 0.155 : 0.11, now + 0.002);
+        slashGain.gain.exponentialRampToValueAtTime(0.0008, now + (isPerfect ? 0.038 : 0.028));
+        slash.connect(slashFilter);
+        slashFilter.connect(slashGain);
+        slashGain.connect(this.sfxGain);
+        slash.start(now);
+        slash.stop(now + 0.044);
+      }
+
+      const toneFilter = this.ctx.createBiquadFilter();
+      toneFilter.type = 'lowpass';
+      toneFilter.frequency.setValueAtTime(isPerfect ? 3100 : 2450, now);
+      toneFilter.frequency.exponentialRampToValueAtTime(980, now + 0.095);
+      toneFilter.connect(this.sfxGain);
+
+      const osc = this.ctx.createOscillator();
+      const toneGain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(pluckHz, now);
+      osc.frequency.exponentialRampToValueAtTime(pluckHz * 1.012, now + 0.024);
+      toneGain.gain.setValueAtTime(0.0001, now);
+      toneGain.gain.linearRampToValueAtTime(isPerfect ? 0.175 : 0.135, now + 0.003);
+      toneGain.gain.exponentialRampToValueAtTime(0.0008, now + (isPerfect ? 0.115 : 0.088));
+      osc.connect(toneGain);
+      toneGain.connect(toneFilter);
+      osc.start(now);
+      osc.stop(now + 0.125);
+
+      if (isPerfect) {
+        const thump = this.ctx.createOscillator();
+        const thumpGain = this.ctx.createGain();
+        thump.type = 'sine';
+        thump.frequency.setValueAtTime(158, now);
+        thump.frequency.exponentialRampToValueAtTime(68, now + 0.055);
+        thumpGain.gain.setValueAtTime(0.0001, now);
+        thumpGain.gain.linearRampToValueAtTime(0.15, now + 0.0025);
+        thumpGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.065);
+        thump.connect(thumpGain);
+        thumpGain.connect(this.sfxGain);
+        thump.start(now);
+        thump.stop(now + 0.072);
       }
       return;
     }

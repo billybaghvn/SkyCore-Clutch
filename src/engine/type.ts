@@ -42,6 +42,7 @@ export interface GameSnapshot {
   goodCount: number;
   missCount: number;
   timingSumMs: number;
+  absTimingSumMs: number;
   timingCount: number;
   isClutch: boolean;
 }

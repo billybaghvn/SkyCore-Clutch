@@ -1,18 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent } from 'react';
 import { AudioEngine } from './audio/AudioEngine';
-import { BEAT_DURATION, BeatSequencer, TRACK_DURATION } from './audio/BeatSequencer';
+import { BeatSequencer, TRACK_DURATION } from './audio/BeatSequencer';
+import {
+  ACHIEVEMENTS,
+  evaluateRunAchievements,
+  readAchievementProgress,
+  saveAchievementProgress,
+  type AchievementId,
+  type AchievementProgress,
+} from './engine/achievements';
 import {
   generateBeatmap,
   generateProBenchmark,
   getComboMultiplier,
+  readStoredFlow,
+  saveStoredFlow,
   type BenchmarkEvent,
+  type FlowMode,
 } from './engine/BeatmapGenerator';
 import {
+  createDronePointerState,
+  POINTER_POP_DECAY_SEC,
   renderFrame,
+  selectNextTargetNote,
+  settleDronePointerAtAngle,
+  snapDronePointer,
+  updateDronePointer,
+  type DronePointerState,
   type DroneTrailPoint,
   type ResumeCountdownState,
 } from './engine/CanvasRenderer';
+import {
+  DIFFICULTIES,
+  DIFFICULTY_LIST,
+  readStoredDifficulty,
+  saveStoredDifficulty,
+  type DifficultyId,
+} from './engine/difficulty';
 import { consumeMissedNotes, evaluateParry } from './engine/ParryEngine';
 import type { GameSnapshot, HitFeedback, Judgment, Particle, PulseNote } from './engine/type';
 import {
@@ -36,6 +61,7 @@ const INITIAL_SNAPSHOT: GameSnapshot = {
   goodCount: 0,
   missCount: 0,
   timingSumMs: 0,
+  absTimingSumMs: 0,
   timingCount: 0,
   isClutch: false,
 };
@@ -44,23 +70,69 @@ interface LeaderboardEntry {
   initials: string;
   score: number;
   maxCombo: number;
+  edition?: ThemeId;
+  /** @deprecated Legacy alias preserved for backward-compatible localStorage reads. */
+  theme?: ThemeId;
+  difficulty?: DifficultyId;
+  flow?: FlowMode;
+}
+
+const EDITION_CODES: Record<ThemeId, string> = {
+  overdrive: 'OD',
+  winter: 'WC',
+  overclock: 'OC',
+};
+
+function setDocumentCursorHidden(hidden: boolean): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.classList.toggle('hide-cursor', hidden);
+  document.body.classList.toggle('hide-cursor', hidden);
+  document.documentElement.style.cursor = hidden ? 'none' : '';
+  document.body.style.cursor = hidden ? 'none' : '';
+  if (hidden && document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+}
+
+function getEntryEdition(entry: LeaderboardEntry): ThemeId | undefined {
+  return entry.edition ?? entry.theme;
+}
+
+function formatLeaderboardTag(entry: LeaderboardEntry): string | null {
+  const edition = getEntryEdition(entry);
+  const parts: string[] = [];
+  if (edition) parts.push(EDITION_CODES[edition]);
+  if (entry.difficulty) parts.push(DIFFICULTIES[entry.difficulty].shortLabel);
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 const LEADERBOARD_KEY = 'skycore-clutch-leaderboard';
 const CALIBRATION_KEY = 'skycore-clutch-calibration';
 
-// Hold CLOCK cleanly at 60.0s while 3 - 2 - 1 GET READY (beats 0..2) is displayed.
-const COUNTDOWN_HOLD_SEC = BEAT_DURATION * 3;
 const CLUTCH_START_SEC = 45;
 const RESUME_COUNTDOWN_SEC = 1.2;
 const RESUME_LABELS = ['3', '2', '1'];
+const ATTRACT_IDLE_MS = 25000;
 
-function computeDisplayTimeLeft(trackTime: number): number {
-  if (trackTime <= COUNTDOWN_HOLD_SEC) return TRACK_DURATION;
+function computeDisplayTimeLeft(trackTime: number, beatDuration: number): number {
+  const countdownHoldSec = beatDuration * 3;
+  if (trackTime <= countdownHoldSec) return TRACK_DURATION;
   if (trackTime >= TRACK_DURATION) return 0;
   if (trackTime >= CLUTCH_START_SEC) return Math.max(0, TRACK_DURATION - trackTime);
-  const activeFraction = (trackTime - COUNTDOWN_HOLD_SEC) / (CLUTCH_START_SEC - COUNTDOWN_HOLD_SEC);
+  const activeFraction = (trackTime - countdownHoldSec) / (CLUTCH_START_SEC - countdownHoldSec);
   return TRACK_DURATION - activeFraction * CLUTCH_START_SEC;
+}
+
+function isValidThemeId(value: unknown): value is ThemeId {
+  return value === 'overdrive' || value === 'winter' || value === 'overclock';
+}
+
+function isValidDifficultyId(value: unknown): value is DifficultyId {
+  return value === 'rookie' || value === 'pro' || value === 'challenger';
+}
+
+function isValidFlowMode(value: unknown): value is FlowMode {
+  return value === 'clockwise' || value === 'dynamic';
 }
 
 function readLeaderboard(): LeaderboardEntry[] {
@@ -69,14 +141,37 @@ function readLeaderboard(): LeaderboardEntry[] {
     if (!stored) return [];
     const entries: unknown = JSON.parse(stored);
     if (!Array.isArray(entries)) return [];
-    return entries
-      .filter((entry): entry is LeaderboardEntry =>
-        typeof entry === 'object' && entry !== null &&
-        typeof entry.initials === 'string' && /^[A-Z0-9]{3}$/.test(entry.initials) &&
-        typeof entry.score === 'number' && Number.isFinite(entry.score) &&
-        typeof entry.maxCombo === 'number' && Number.isFinite(entry.maxCombo))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 10);
+    const normalized: LeaderboardEntry[] = [];
+    for (const raw of entries) {
+      if (typeof raw !== 'object' || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      if (
+        typeof entry.initials !== 'string' ||
+        !/^[A-Z0-9]{3}$/.test(entry.initials) ||
+        typeof entry.score !== 'number' ||
+        !Number.isFinite(entry.score) ||
+        typeof entry.maxCombo !== 'number' ||
+        !Number.isFinite(entry.maxCombo)
+      ) {
+        continue;
+      }
+      const edition = isValidThemeId(entry.edition)
+        ? entry.edition
+        : isValidThemeId(entry.theme)
+          ? entry.theme
+          : undefined;
+      const difficulty = isValidDifficultyId(entry.difficulty) ? entry.difficulty : undefined;
+      const flow = isValidFlowMode(entry.flow) ? entry.flow : undefined;
+      normalized.push({
+        initials: entry.initials,
+        score: entry.score,
+        maxCombo: entry.maxCombo,
+        ...(edition ? { edition } : {}),
+        ...(difficulty ? { difficulty } : {}),
+        ...(flow ? { flow } : {}),
+      });
+    }
+    return normalized.sort((a, b) => b.score - a.score).slice(0, 10);
   } catch (error) {
     console.error('Unable to load the SkyCore leaderboard.', error);
     return [];
@@ -145,7 +240,7 @@ export default function Game() {
   const benchmarkRef = useRef<BenchmarkEvent[]>([]);
   const particlesRef = useRef<Particle[]>([]);
   const feedbackRef = useRef<HitFeedback | null>(null);
-  const droneAngleRef = useRef<number>(-Math.PI / 2);
+  const dronePointerRef = useRef<DronePointerState>(createDronePointerState(-Math.PI / 2));
   const droneTrailRef = useRef<DroneTrailPoint[]>([]);
   const impactAngleRef = useRef(0);
   const shakeRef = useRef<number>(0);
@@ -160,17 +255,35 @@ export default function Game() {
   const resumeStartTsRef = useRef<number | null>(null);
   const resumingCommitRef = useRef(false);
   const resultIdleTimerRef = useRef<number | null>(null);
+  const usedPauseRef = useRef(false);
 
-  // Cursor hide threshold (> 8px movement required to reveal during active play).
+  // IDLE Booth Attract Mode state (purely visual AI demo, zero score/audio side effects).
+  const idleSinceRef = useRef(0);
+  const idlePointerAnchorRef = useRef<{ x: number; y: number } | null>(null);
+  const attractModeRef = useRef(false);
+  const attractStartTsRef = useRef(0);
+  const attractNotesRef = useRef<PulseNote[]>([]);
+  const attractComboRef = useRef(0);
+  const [isAttractMode, setIsAttractMode] = useState(false);
+
+  // Track pointer position for IDLE Attract Mode inactivity anchor.
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
-  const hideAnchorPosRef = useRef<{ x: number; y: number } | null>(null);
 
   const [themeId, setThemeId] = useState<ThemeId>(readStoredTheme);
   const themeRef = useRef<ThemeId>(themeId);
+  const [difficultyId, setDifficultyId] = useState<DifficultyId>(readStoredDifficulty);
+  const difficultyRef = useRef<DifficultyId>(difficultyId);
+  const [flowMode, setFlowMode] = useState<FlowMode>(readStoredFlow);
+  const flowRef = useRef<FlowMode>(flowMode);
+  const [achievements, setAchievements] = useState<AchievementProgress>(readAchievementProgress);
+  const achievementsRef = useRef<AchievementProgress>(achievements);
+  const [newlyUnlockedIds, setNewlyUnlockedIds] = useState<AchievementId[]>([]);
+  const [runEarnedIds, setRunEarnedIds] = useState<AchievementId[]>([]);
+  const [badgesOpen, setBadgesOpen] = useState(false);
+  const badgesOpenRef = useRef(false);
   const [hud, setHud] = useState<GameSnapshot>(INITIAL_SNAPSHOT);
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [cursorHidden, setCursorHidden] = useState(false);
   const [proTargetScore, setProTargetScore] = useState(0);
   const [calibrationMs, setCalibrationMs] = useState(readCalibration);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(readLeaderboard);
@@ -189,10 +302,58 @@ export default function Game() {
     }
   }, []);
 
-  const hideCursor = useCallback(() => {
-    hideAnchorPosRef.current = lastPointerPosRef.current;
-    setCursorHidden(true);
+  const exitAttractMode = useCallback(() => {
+    idleSinceRef.current = performance.now();
+    idlePointerAnchorRef.current = lastPointerPosRef.current;
+    if (!attractModeRef.current) return;
+    attractModeRef.current = false;
+    attractNotesRef.current = [];
+    attractComboRef.current = 0;
+    particlesRef.current = [];
+    feedbackRef.current = null;
+    snapDronePointer(dronePointerRef.current, -Math.PI / 2, droneTrailRef.current);
+    shakeRef.current = 0;
+    setIsAttractMode(false);
   }, []);
+
+  const updateBadgesOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setBadgesOpen((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      badgesOpenRef.current = resolved;
+      return resolved;
+    });
+  }, []);
+
+  const isGameplayCursorHidden = hud.phase === 'PLAYING' || hud.phase === 'RESUMING';
+
+  useEffect(() => {
+    setDocumentCursorHidden(isGameplayCursorHidden);
+    return () => setDocumentCursorHidden(false);
+  }, [isGameplayCursorHidden]);
+
+  useEffect(() => {
+    const onWindowFocus = () => {
+      if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
+        setDocumentCursorHidden(true);
+      }
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+      setDocumentCursorHidden(false);
+    };
+  }, []);
+
+  // Close the top-right badges popover when clicking outside it.
+  useEffect(() => {
+    if (!badgesOpen) return;
+    const onOutsidePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof HTMLElement && event.target.closest('.badges-anchor')) return;
+      updateBadgesOpen(false);
+    };
+    window.addEventListener('pointerdown', onOutsidePointerDown);
+    return () => window.removeEventListener('pointerdown', onOutsidePointerDown);
+  }, [badgesOpen, updateBadgesOpen]);
 
   const ensureIdleBgm = useCallback(async (fadeSec = 0.4) => {
     if (stateRef.current.phase !== 'IDLE' && stateRef.current.phase !== 'RESULT') return;
@@ -261,6 +422,7 @@ export default function Game() {
     themeRef.current = nextTheme;
     setThemeId(nextTheme);
     saveStoredTheme(nextTheme);
+    idleSinceRef.current = performance.now();
 
     if (stateRef.current.phase === 'IDLE') {
       void audio.tryResume().then((running) => {
@@ -276,8 +438,27 @@ export default function Game() {
     }
   }, [audio, sequencer]);
 
+  const selectDifficulty = useCallback((nextDifficulty: DifficultyId) => {
+    difficultyRef.current = nextDifficulty;
+    setDifficultyId(nextDifficulty);
+    saveStoredDifficulty(nextDifficulty);
+    idleSinceRef.current = performance.now();
+  }, []);
+
+  const selectFlow = useCallback((nextFlow: FlowMode) => {
+    flowRef.current = nextFlow;
+    setFlowMode(nextFlow);
+    saveStoredFlow(nextFlow);
+    idleSinceRef.current = performance.now();
+  }, []);
+
   useEffect(() => {
-    const onFullscreenChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+      if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
+        setDocumentCursorHidden(true);
+      }
+    };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, []);
@@ -344,22 +525,15 @@ export default function Game() {
       shakeRef.current = 12;
       spawnParticles(result.note.angle, 'MISS');
     } else {
-      const prevAngle = droneAngleRef.current;
-      const angleDiff = Math.atan2(
-        Math.sin(result.note.angle - prevAngle),
-        Math.cos(result.note.angle - prevAngle),
-      );
-      if (Math.abs(angleDiff) > 0.02) {
-        droneTrailRef.current.unshift({ angle: prevAngle, life: 0.16 });
-        if (droneTrailRef.current.length > 12) droneTrailRef.current.length = 12;
-      }
-      droneAngleRef.current = result.note.angle;
+      settleDronePointerAtAngle(dronePointerRef.current, result.note.angle, droneTrailRef.current);
 
       snapshot.combo += 1;
       const comboMultiplier = getComboMultiplier(snapshot.combo);
+      const difficultyMultiplier = DIFFICULTIES[difficultyRef.current].scoreMultiplier;
       snapshot.maxCombo = Math.max(snapshot.maxCombo, snapshot.combo);
-      snapshot.score += Math.round(result.baseScore * clutchMultiplier * comboMultiplier);
+      snapshot.score += Math.round(result.baseScore * clutchMultiplier * comboMultiplier * difficultyMultiplier);
       snapshot.timingSumMs += result.signedDeltaMs;
+      snapshot.absTimingSumMs += result.deltaMs;
       snapshot.timingCount += 1;
       if (result.judgment === 'PERFECT') snapshot.perfectCount += 1;
       else if (result.judgment === 'GREAT') snapshot.greatCount += 1;
@@ -371,16 +545,23 @@ export default function Game() {
 
     snapshot.lastJudgment = result.judgment;
     feedbackRef.current = { judgment: result.judgment, time: judgedTime, x: 0, y: 0 };
-    audio.playParrySfx(result.judgment, snapshot.combo, themeRef.current, judgedTime);
+    const beatDuration = 60 / THEMES[themeRef.current].bpm;
+    audio.playParrySfx(result.judgment, snapshot.combo, themeRef.current, judgedTime, beatDuration);
     setHud({ ...snapshot });
   }, [audio, spawnParticles]);
 
   const startGame = useCallback(async () => {
     if (startingRef.current) return;
     startingRef.current = true;
+    exitAttractMode();
+    updateBadgesOpen(false);
+    setNewlyUnlockedIds([]);
+    setRunEarnedIds([]);
+    usedPauseRef.current = false;
     clearResultIdleTimer();
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
+    setDocumentCursorHidden(true);
 
     try {
       // Smoothly fade out IDLE BGM over 150ms into gameplay.
@@ -388,14 +569,18 @@ export default function Game() {
       const startCtxTime = await audio.startTrack();
       audio.playStartCue(startCtxTime, themeRef.current);
       sequencer.start(startCtxTime, themeRef.current);
-      const notes = generateBeatmap();
+      const activeBeatDuration = 60 / THEMES[themeRef.current].bpm;
+      const diffMultiplier = DIFFICULTIES[difficultyRef.current].scoreMultiplier;
+      const notes = generateBeatmap(activeBeatDuration, difficultyRef.current, flowRef.current);
       notesRef.current = notes;
-      const benchmark = generateProBenchmark(notes);
+      const benchmark = generateProBenchmark(notes, diffMultiplier);
       benchmarkRef.current = benchmark;
       setProTargetScore(benchmark.reduce((total, event) => total + event.score, 0));
       particlesRef.current = [];
       feedbackRef.current = null;
-      droneTrailRef.current = [];
+      const firstNote = selectNextTargetNote(notes);
+      const initialAngle = firstNote ? firstNote.angle : -Math.PI / 2;
+      snapDronePointer(dronePointerRef.current, initialAngle, droneTrailRef.current);
       impactAngleRef.current = 0;
       shakeRef.current = 0;
       pausedTrackTimeRef.current = 0;
@@ -404,20 +589,22 @@ export default function Game() {
       scoreSavedRef.current = false;
       setScoreSaved(false);
       setStorageError(null);
-      hideCursor();
+      setDocumentCursorHidden(true);
       setHud({ ...stateRef.current });
     } catch (error) {
       console.error('Unable to start the audio engine.', error);
+      setDocumentCursorHidden(false);
       setStorageError('AUDIO COULD NOT START — CLICK TO RETRY');
     } finally {
       startingRef.current = false;
     }
-  }, [audio, clearResultIdleTimer, hideCursor, sequencer]);
+  }, [audio, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
 
   const pauseGame = useCallback(() => {
     const phase = stateRef.current.phase;
     if (phase !== 'PLAYING' && phase !== 'RESUMING') return;
 
+    usedPauseRef.current = true;
     if (phase === 'PLAYING') {
       pausedTrackTimeRef.current = Math.max(0, audio.getTrackTime());
       sequencer.pause();
@@ -426,9 +613,11 @@ export default function Game() {
       resumeStartTsRef.current = null;
       resumingCommitRef.current = false;
     }
+    droneTrailRef.current = [];
+    dronePointerRef.current.snapPop = 0;
 
     stateRef.current = { ...stateRef.current, phase: 'PAUSED' };
-    setCursorHidden(false);
+    setDocumentCursorHidden(false);
     setHud({ ...stateRef.current });
   }, [audio, sequencer]);
 
@@ -437,9 +626,9 @@ export default function Game() {
     resumeStartTsRef.current = performance.now();
     resumingCommitRef.current = false;
     stateRef.current = { ...stateRef.current, phase: 'RESUMING' };
-    hideCursor();
+    setDocumentCursorHidden(true);
     setHud({ ...stateRef.current });
-  }, [hideCursor]);
+  }, []);
 
   const restartRun = useCallback(async () => {
     if (startingRef.current) return;
@@ -452,6 +641,8 @@ export default function Game() {
 
   const goToMainMenu = useCallback(async () => {
     clearResultIdleTimer();
+    exitAttractMode();
+    updateBadgesOpen(false);
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
     sequencer.stop();
@@ -461,7 +652,7 @@ export default function Game() {
     benchmarkRef.current = [];
     particlesRef.current = [];
     feedbackRef.current = null;
-    droneTrailRef.current = [];
+    snapDronePointer(dronePointerRef.current, -Math.PI / 2, droneTrailRef.current);
     impactAngleRef.current = 0;
     shakeRef.current = 0;
     pausedTrackTimeRef.current = 0;
@@ -470,7 +661,7 @@ export default function Game() {
     scoreSavedRef.current = false;
     setScoreSaved(false);
     setStorageError(null);
-    setCursorHidden(false);
+    setDocumentCursorHidden(false);
     setHud({ ...stateRef.current });
 
     if (!sequencer.isIdleRunning()) {
@@ -478,7 +669,7 @@ export default function Game() {
     } else {
       sequencer.switchIdleTheme(themeRef.current, 0.35);
     }
-  }, [audio, clearResultIdleTimer, sequencer]);
+  }, [audio, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
 
   const toggleMute = useCallback(() => {
     const nextMuted = !muted;
@@ -503,9 +694,38 @@ export default function Game() {
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [pauseGame]);
 
+  // Reset the 25s idle timer on keydown, pointerdown, wheel, and pointermove (> 8px).
+  // Exit active Attract Mode only on keydown or pointerdown without starting a phantom run.
+  useEffect(() => {
+    const onWakeCapture = (event: Event) => {
+      if (stateRef.current.phase !== 'IDLE') return;
+      if (attractModeRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        exitAttractMode();
+        return;
+      }
+      idleSinceRef.current = performance.now();
+    };
+    const onIdleWheel = () => {
+      if (stateRef.current.phase === 'IDLE' && !attractModeRef.current) {
+        idleSinceRef.current = performance.now();
+      }
+    };
+    window.addEventListener('keydown', onWakeCapture, true);
+    window.addEventListener('pointerdown', onWakeCapture, true);
+    window.addEventListener('wheel', onIdleWheel, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', onWakeCapture, true);
+      window.removeEventListener('pointerdown', onWakeCapture, true);
+      window.removeEventListener('wheel', onIdleWheel);
+    };
+  }, [exitAttractMode]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat) return;
+      if (attractModeRef.current) return;
       const inEditable =
         event.target instanceof HTMLElement &&
         Boolean(event.target.closest('input, textarea, select, [contenteditable="true"]'));
@@ -517,6 +737,8 @@ export default function Game() {
         } else if (stateRef.current.phase === 'PAUSED') {
           event.preventDefault();
           beginResume();
+        } else if (stateRef.current.phase === 'IDLE' && badgesOpenRef.current) {
+          updateBadgesOpen(false);
         }
         return;
       }
@@ -528,35 +750,28 @@ export default function Game() {
 
       event.preventDefault();
       if (stateRef.current.phase === 'PLAYING') {
-        hideCursor();
         triggerParry();
       } else if (stateRef.current.phase === 'IDLE') {
-        hideCursor();
         void startGame();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [beginResume, hideCursor, pauseGame, startGame, triggerParry]);
+  }, [beginResume, pauseGame, startGame, triggerParry, updateBadgesOpen]);
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
       const pos = { x: event.clientX, y: event.clientY };
       lastPointerPosRef.current = pos;
 
-      if (stateRef.current.phase !== 'PLAYING' && stateRef.current.phase !== 'RESUMING') {
-        setCursorHidden(false);
-        return;
-      }
-
-      const anchor = hideAnchorPosRef.current;
-      if (!anchor) {
-        hideAnchorPosRef.current = pos;
-        return;
-      }
-
-      if (Math.hypot(pos.x - anchor.x, pos.y - anchor.y) > 8) {
-        setCursorHidden(false);
+      if (stateRef.current.phase === 'IDLE' && !attractModeRef.current) {
+        const idleAnchor = idlePointerAnchorRef.current;
+        if (!idleAnchor) {
+          idlePointerAnchorRef.current = pos;
+        } else if (Math.hypot(pos.x - idleAnchor.x, pos.y - idleAnchor.y) > 8) {
+          idlePointerAnchorRef.current = pos;
+          idleSinceRef.current = performance.now();
+        }
       }
     };
 
@@ -589,7 +804,14 @@ export default function Game() {
   const saveScore = useCallback((event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (scoreSavedRef.current) return;
-    const entry = { initials: initials.toUpperCase(), score: stateRef.current.score, maxCombo: stateRef.current.maxCombo };
+    const entry: LeaderboardEntry = {
+      initials: initials.toUpperCase(),
+      score: stateRef.current.score,
+      maxCombo: stateRef.current.maxCombo,
+      edition: themeRef.current,
+      difficulty: difficultyRef.current,
+      flow: flowRef.current,
+    };
     const next = [...leaderboard, entry].sort((a, b) => b.score - a.score).slice(0, 10);
     try {
       window.localStorage.setItem(LEADERBOARD_KEY, JSON.stringify(next));
@@ -645,6 +867,10 @@ export default function Game() {
         droneTrailRef.current = droneTrailRef.current
           .map((point) => ({ ...point, life: point.life - dt }))
           .filter((point) => point.life > 0);
+        dronePointerRef.current.snapPop = Math.max(
+          0,
+          dronePointerRef.current.snapPop - dt / POINTER_POP_DECAY_SEC,
+        );
       }
 
       const canvas = canvasRef.current;
@@ -668,6 +894,12 @@ export default function Game() {
                 resumingCommitRef.current = false;
                 if (stateRef.current.phase !== 'RESUMING') return;
                 resumeStartTsRef.current = null;
+                const resumedTarget = selectNextTargetNote(notesRef.current);
+                snapDronePointer(
+                  dronePointerRef.current,
+                  resumedTarget ? resumedTarget.angle : dronePointerRef.current.angle,
+                  droneTrailRef.current,
+                );
                 sequencer.resume();
                 stateRef.current = { ...stateRef.current, phase: 'PLAYING' };
                 setHud({ ...stateRef.current });
@@ -675,14 +907,83 @@ export default function Game() {
             }
           }
 
+          const activeBeatDuration = 60 / THEMES[themeRef.current].bpm;
+
+          // Trigger Booth Attract Mode after 25s of IDLE inactivity.
+          if (snapshot.phase === 'IDLE' && idleSinceRef.current === 0) {
+            idleSinceRef.current = ts;
+          }
+          if (
+            snapshot.phase === 'IDLE' &&
+            !attractModeRef.current &&
+            !badgesOpenRef.current &&
+            ts - idleSinceRef.current >= ATTRACT_IDLE_MS
+          ) {
+            attractModeRef.current = true;
+            attractStartTsRef.current = ts;
+            attractComboRef.current = 0;
+            attractNotesRef.current = generateBeatmap(activeBeatDuration, 'pro', flowRef.current);
+            particlesRef.current = [];
+            feedbackRef.current = null;
+            const firstAttract = selectNextTargetNote(attractNotesRef.current);
+            snapDronePointer(
+              dronePointerRef.current,
+              firstAttract ? firstAttract.angle : -Math.PI / 2,
+              droneTrailRef.current,
+            );
+            setIsAttractMode(true);
+          }
+
+          const isAttract = snapshot.phase === 'IDLE' && attractModeRef.current;
+          const attractTime = isAttract ? ((ts - attractStartTsRef.current) / 1000) % TRACK_DURATION : 0;
+          if (isAttract && attractTime < 0.08 && attractNotesRef.current.every((note) => note.resolved)) {
+            attractNotesRef.current = generateBeatmap(activeBeatDuration, 'pro', flowRef.current);
+            attractComboRef.current = 0;
+            const firstAttract = selectNextTargetNote(attractNotesRef.current);
+            snapDronePointer(
+              dronePointerRef.current,
+              firstAttract ? firstAttract.angle : -Math.PI / 2,
+              droneTrailRef.current,
+            );
+          }
+
           const trackTime = snapshot.phase === 'PLAYING'
             ? Math.max(0, audio.getTrackTime())
             : isFrozen
               ? pausedTrackTimeRef.current
-              : ts / 1000;
+              : isAttract
+                ? attractTime
+                : ts / 1000;
           const renderTime = snapshot.phase === 'PLAYING' || isFrozen
             ? trackTime - calibrationRef.current / 1000
             : trackTime;
+
+          if (isAttract) {
+            const nextAttract = selectNextTargetNote(attractNotesRef.current);
+            if (nextAttract) {
+              updateDronePointer(
+                dronePointerRef.current,
+                nextAttract,
+                attractTime,
+                dt,
+                droneTrailRef.current,
+              );
+
+              if (attractTime >= nextAttract.hitTime - 0.008) {
+                nextAttract.resolved = true;
+                impactAngleRef.current = nextAttract.angle;
+                settleDronePointerAtAngle(
+                  dronePointerRef.current,
+                  nextAttract.angle,
+                  droneTrailRef.current,
+                );
+                attractComboRef.current += 1;
+                const demoJudgment: Judgment = nextAttract.id % 5 === 0 ? 'GREAT' : 'PERFECT';
+                feedbackRef.current = { judgment: demoJudgment, time: attractTime, x: 0, y: 0 };
+                spawnParticles(nextAttract.angle, demoJudgment);
+              }
+            }
+          }
 
           if (snapshot.phase === 'PLAYING') {
             sequencer.update();
@@ -696,29 +997,22 @@ export default function Game() {
               impactAngleRef.current = missed[0].angle;
               for (const note of missed) spawnParticles(note.angle, 'MISS');
               feedbackRef.current = { judgment: 'MISS', time: judgedTime, x: 0, y: 0 };
-              audio.playParrySfx('MISS', 0, themeRef.current, judgedTime);
+              audio.playParrySfx('MISS', 0, themeRef.current, judgedTime, activeBeatDuration);
             }
 
-            const nextNote = notesRef.current.find((note) => !note.resolved);
+            const nextNote = selectNextTargetNote(notesRef.current);
             if (nextNote) {
-              const previousAngle = droneAngleRef.current;
-              const angleDelta = Math.atan2(
-                Math.sin(nextNote.angle - droneAngleRef.current),
-                Math.cos(nextNote.angle - droneAngleRef.current),
+              updateDronePointer(
+                dronePointerRef.current,
+                nextNote,
+                judgedTime,
+                dt,
+                droneTrailRef.current,
               );
-              droneAngleRef.current += angleDelta * (1 - Math.exp(-20 * dt));
-              const movedAngle = Math.atan2(
-                Math.sin(droneAngleRef.current - previousAngle),
-                Math.cos(droneAngleRef.current - previousAngle),
-              );
-              if (Math.abs(movedAngle) > 0.01) {
-                droneTrailRef.current.unshift({ angle: previousAngle, life: 0.16 });
-                if (droneTrailRef.current.length > 12) droneTrailRef.current.length = 12;
-              }
             }
 
             snapshot.isClutch = trackTime >= CLUTCH_START_SEC;
-            snapshot.timeLeft = computeDisplayTimeLeft(trackTime);
+            snapshot.timeLeft = computeDisplayTimeLeft(trackTime, activeBeatDuration);
             snapshot.ghostScore = benchmarkRef.current.reduce(
               (total, event) => total + (event.hitTime <= trackTime ? event.score : 0),
               0,
@@ -730,17 +1024,61 @@ export default function Game() {
               snapshot.timeLeft = 0;
               lastActivityRef.current = performance.now();
               notesRef.current = [];
-              setCursorHidden(false);
+              setDocumentCursorHidden(false);
+
+              // Deterministically evaluate & persist arcade achievements BEFORE rendering RESULT.
+              const finalBenchmark = Math.max(
+                snapshot.ghostScore,
+                benchmarkRef.current.reduce((sum, event) => sum + event.score, 0),
+                1,
+              );
+              const judgedCount =
+                snapshot.perfectCount + snapshot.greatCount + snapshot.goodCount + snapshot.missCount;
+              const finalAccuracyPct = judgedCount > 0
+                ? ((snapshot.perfectCount + snapshot.greatCount * 0.75 + snapshot.goodCount * 0.4) / judgedCount) * 100
+                : 0;
+              const avgMs = snapshot.timingCount > 0 ? snapshot.timingSumMs / snapshot.timingCount : null;
+              const meanAbsMs = snapshot.timingCount > 0 ? snapshot.absTimingSumMs / snapshot.timingCount : null;
+              const storedProgress = readAchievementProgress();
+              const mergedProgress: AchievementProgress = {
+                unlockedIds: [...new Set([...storedProgress.unlockedIds, ...achievementsRef.current.unlockedIds])],
+                completedThemes: [
+                  ...new Set([...storedProgress.completedThemes, ...achievementsRef.current.completedThemes]),
+                ],
+              };
+              const { next, newlyUnlocked, earnedThisRun } = evaluateRunAchievements(
+                {
+                  theme: themeRef.current,
+                  difficulty: difficultyRef.current,
+                  missCount: snapshot.missCount,
+                  totalJudged: judgedCount,
+                  timingCount: snapshot.timingCount,
+                  meanAbsTimingMs: meanAbsMs,
+                  avgTimingMs: avgMs,
+                  accuracyPct: finalAccuracyPct,
+                  beatPro: snapshot.score >= finalBenchmark,
+                  usedPause: usedPauseRef.current,
+                },
+                mergedProgress,
+              );
+              achievementsRef.current = next;
+              saveAchievementProgress(next);
+              setAchievements(next);
+              setNewlyUnlockedIds(newlyUnlocked);
+              setRunEarnedIds(earnedThisRun);
               setHud({ ...snapshot });
 
-              // Let the resolving finale chord ring out (~2.1s) then softly fade into IDLE BGM.
+              // Smoothly crossfade from the resolving finale chord into the IDLE lobby loop.
+              const isOverclockRun = themeRef.current === 'overclock';
+              const idleCrossfadeDelayMs = isOverclockRun ? 650 : 2150;
+              const idleFadeInSec = isOverclockRun ? 1.8 : 0.8;
               clearResultIdleTimer();
               resultIdleTimerRef.current = window.setTimeout(() => {
                 resultIdleTimerRef.current = null;
                 if (stateRef.current.phase === 'RESULT' || stateRef.current.phase === 'IDLE') {
-                  sequencer.startIdle(themeRef.current, 0.8);
+                  sequencer.startIdle(themeRef.current, idleFadeInSec);
                 }
-              }, 2150);
+              }, idleCrossfadeDelayMs);
             } else if (ts - lastHudSync > 100) {
               lastHudSync = ts;
               setHud({ ...snapshot });
@@ -749,7 +1087,8 @@ export default function Game() {
             snapshot.phase = 'IDLE';
             stateRef.current = { ...INITIAL_SNAPSHOT };
             notesRef.current = [];
-            setCursorHidden(false);
+            idleSinceRef.current = ts;
+            setDocumentCursorHidden(false);
             setHud({ ...stateRef.current });
             if (!sequencer.isIdleRunning()) {
               sequencer.startIdle(themeRef.current, 0.6);
@@ -771,19 +1110,23 @@ export default function Game() {
             width,
             height,
             renderTime,
-            notesRef.current,
-            droneAngleRef.current,
+            isAttract ? attractNotesRef.current : notesRef.current,
+            dronePointerRef.current.angle,
             droneTrailRef.current,
             particlesRef.current,
             feedbackRef.current,
             impactAngleRef.current,
-            snapshot.combo,
+            isAttract ? attractComboRef.current : snapshot.combo,
             isFrozen ? 0 : shakeRef.current,
-            snapshot.isClutch,
-            snapshot.phase === 'PLAYING' || isFrozen,
+            isAttract ? attractTime >= CLUTCH_START_SEC : snapshot.isClutch,
+            snapshot.phase === 'PLAYING' || isFrozen || isAttract,
             THEMES[themeRef.current],
             snapshot.phase === 'RESULT' || snapshot.phase === 'PAUSED',
             resumeCountdown,
+            activeBeatDuration,
+            dronePointerRef.current.snapPop,
+            dronePointerRef.current.isRapidSwitch,
+            snapshot.phase === 'IDLE' && !isAttract,
           );
         }
       }
@@ -812,30 +1155,100 @@ export default function Game() {
   const accuracyPct = totalJudged > 0
     ? ((hud.perfectCount + hud.greatCount * 0.75 + hud.goodCount * 0.4) / totalJudged) * 100
     : 0;
-  const avgTimingMs = hud.timingCount > 0 ? Math.round(hud.timingSumMs / hud.timingCount) : null;
-  const avgTimingLabel = avgTimingMs === null ? '--' : `${avgTimingMs > 0 ? '+' : ''}${avgTimingMs}ms`;
+  const meanAbsTimingMs = hud.timingCount > 0 ? Math.round(hud.absTimingSumMs / hud.timingCount) : null;
+  const avgBiasMs = hud.timingCount > 0 ? Math.round(hud.timingSumMs / hud.timingCount) : null;
+  const avgTimingLabel = meanAbsTimingMs === null ? '--' : `±${meanAbsTimingMs}ms`;
+  const avgBiasLabel = avgBiasMs === null
+    ? null
+    : `BIAS ${avgBiasMs > 0 ? '+' : ''}${avgBiasMs}ms`;
 
-  const otherThemeId: ThemeId = themeId === 'overdrive' ? 'winter' : 'overdrive';
+  const earnedBadgesOrdered = ACHIEVEMENTS
+    .filter((badge) => achievements.unlockedIds.includes(badge.id))
+    .sort((a, b) => {
+      const aNew = newlyUnlockedIds.includes(a.id) ? 0 : 1;
+      const bNew = newlyUnlockedIds.includes(b.id) ? 0 : 1;
+      return aNew - bNew;
+    });
+
+  const otherThemeId: ThemeId = themeId === 'overdrive' ? 'winter' : themeId === 'winter' ? 'overclock' : 'overdrive';
+  const unlockedBadgeCount = achievements.unlockedIds.length;
   const showActiveHud = hud.phase === 'PLAYING' || hud.phase === 'PAUSED' || hud.phase === 'RESUMING';
-  const shouldHideCursor = cursorHidden && (hud.phase === 'PLAYING' || hud.phase === 'RESUMING');
 
   return (
     <main
-      className={`game-shell game-root theme-${themeId}${shouldHideCursor ? ' hide-cursor' : ''}`}
+      className={`game-shell game-root theme-${themeId}${isGameplayCursorHidden ? ' hide-cursor' : ''}`}
       style={activeTheme.cssVars as CSSProperties}
       onPointerDown={(event) => {
         if (
           !(event.target instanceof HTMLElement && event.target.closest('.top-controls, .pause-overlay')) &&
-          stateRef.current.phase === 'PLAYING'
+          (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING')
         ) {
-          triggerParry();
+          event.preventDefault();
+          setDocumentCursorHidden(true);
+          if (stateRef.current.phase === 'PLAYING') {
+            triggerParry();
+          }
+        }
+      }}
+      onContextMenu={(event) => {
+        if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
+          event.preventDefault();
+        }
+      }}
+      onDragStart={(event) => {
+        if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
+          event.preventDefault();
         }
       }}
     >
-      <canvas ref={canvasRef} className="game-canvas" aria-label="SkyCore Clutch rhythm game" />
+      <canvas
+        ref={canvasRef}
+        className="game-canvas"
+        style={{ cursor: isGameplayCursorHidden ? 'none' : undefined }}
+        aria-label="SkyCore Clutch rhythm game"
+      />
       <div className="broadcast-texture" aria-hidden="true" />
 
       <div className="top-controls" onPointerDown={(event) => event.stopPropagation()}>
+        {hud.phase === 'IDLE' && !isAttractMode && (
+          <div className="badges-anchor">
+            <button
+              type="button"
+              className={`tactical-btn badges-toggle${badgesOpen ? ' active' : ''}`}
+              aria-expanded={badgesOpen}
+              onClick={() => {
+                idleSinceRef.current = performance.now();
+                updateBadgesOpen((open) => !open);
+              }}
+            >
+              <span className="badges-pip" aria-hidden="true" />
+              <span>BADGES</span>
+              <strong>{unlockedBadgeCount}/{ACHIEVEMENTS.length}</strong>
+            </button>
+            {badgesOpen && (
+              <div className="badges-popover" role="region" aria-label="Arcade achievements">
+                <div className="badges-popover-head">
+                  <span>ACHIEVEMENTS</span>
+                  <strong>{unlockedBadgeCount}/{ACHIEVEMENTS.length}</strong>
+                </div>
+                <ul className="badges-list">
+                  {ACHIEVEMENTS.map((badge) => {
+                    const unlocked = achievements.unlockedIds.includes(badge.id);
+                    return (
+                      <li key={badge.id} className={unlocked ? 'unlocked' : 'locked'}>
+                        <span className="badge-icon">{badge.icon}</span>
+                        <span className="badge-copy">
+                          <strong>{badge.name}</strong>
+                          <small>{badge.description}</small>
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
         {showActiveHud && (
           <button
             className="tactical-btn pause-button"
@@ -982,7 +1395,17 @@ export default function Game() {
         </section>
       )}
 
-      {hud.phase === 'IDLE' && (
+      {hud.phase === 'IDLE' && isAttractMode && (
+        <section className="attract-overlay" aria-live="polite">
+          <div className="attract-badge">
+            <span className="edition-dot" aria-hidden="true" />
+            ATTRACT DEMO · PRESS ANY KEY
+          </div>
+          <p className="attract-sub">{activeTheme.name} · {activeTheme.bpm} BPM</p>
+        </section>
+      )}
+
+      {hud.phase === 'IDLE' && !isAttractMode && (
         <section className="title-screen">
           <div className="broadcast-header">
             <span className="broadcast-brand">CLOUD9</span>
@@ -997,13 +1420,17 @@ export default function Game() {
               <span className="edition-dot" aria-hidden="true" />
               {activeTheme.editionTag}
             </p>
-            <h1>
-              {themeId === 'winter' ? (
-                <>WINTER <span>CLUTCH</span></>
-              ) : (
-                <>SKYCORE <span>CLUTCH</span></>
-              )}
-            </h1>
+            <div className="hero-title-slot">
+              <h1>
+                {themeId === 'winter' ? (
+                  <>WINTER <span>CLUTCH</span></>
+                ) : themeId === 'overclock' ? (
+                  <>OVER<span>CLOCK</span></>
+                ) : (
+                  <>SKYCORE <span>CLUTCH</span></>
+                )}
+              </h1>
+            </div>
             <p className="intro-copy">{activeTheme.tagline}</p>
 
             <div className="mode-selector" role="group" aria-label="Select game edition">
@@ -1018,17 +1445,57 @@ export default function Game() {
                     onClick={() => selectTheme(option.id)}
                   >
                     <span className="mode-option-top">
-                      <span className="mode-option-name">{option.name}</span>
+                      <span className="mode-option-name">{option.shortName}</span>
                       <span className="mode-option-swatches" aria-hidden="true">
                         {option.swatches.map((swatchColor) => (
                           <span key={swatchColor} className="mode-swatch" style={{ background: swatchColor }} />
                         ))}
                       </span>
                     </span>
-                    <span className="mode-option-sub">{option.editionTag}</span>
+                    <span className="mode-option-sub">{option.bpm} BPM</span>
                   </button>
                 );
               })}
+            </div>
+
+            <div className="difficulty-selector" role="group" aria-label="Select difficulty">
+              {DIFFICULTY_LIST.map((option) => {
+                const isSelected = option.id === difficultyId;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    className={`diff-pill${isSelected ? ' active' : ''}`}
+                    onClick={() => selectDifficulty(option.id)}
+                  >
+                    <span>{option.label}</span>
+                    <small>{option.multiplierLabel}</small>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flow-selector">
+              <span className="flow-label" id="flow-selector-label">FLOW:</span>
+              <div className="flow-options" role="group" aria-labelledby="flow-selector-label">
+                <button
+                  type="button"
+                  aria-pressed={flowMode === 'clockwise'}
+                  className={`flow-pill${flowMode === 'clockwise' ? ' active' : ''}`}
+                  onClick={() => selectFlow('clockwise')}
+                >
+                  CLOCKWISE
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={flowMode === 'dynamic'}
+                  className={`flow-pill${flowMode === 'dynamic' ? ' active' : ''}`}
+                  onClick={() => selectFlow('dynamic')}
+                >
+                  DYNAMIC
+                </button>
+              </div>
             </div>
 
             <button
@@ -1069,15 +1536,27 @@ export default function Game() {
               <p className="leaderboard-empty">NO RUNS RECORDED YET</p>
             ) : (
               <ol className="leaderboard-list">
-                {leaderboard.map((entry, index) => (
-                  <li key={`${entry.initials}-${entry.score}-${index}`}>
-                    <span>
-                      <span className="lb-rank">{String(index + 1).padStart(2, '0')}</span>
-                      <span className="lb-name">{entry.initials}</span>
-                    </span>
-                    <strong>{entry.score.toLocaleString()}</strong>
-                  </li>
-                ))}
+                {leaderboard.map((entry, index) => {
+                  const tagText = formatLeaderboardTag(entry);
+                  const entryEdition = getEntryEdition(entry);
+                  return (
+                    <li key={`${entry.initials}-${entry.score}-${index}`}>
+                      <span className="lb-entry-left">
+                        <span className="lb-rank">{String(index + 1).padStart(2, '0')}</span>
+                        <span className="lb-name">{entry.initials}</span>
+                        {tagText && (
+                          <span className={`lb-tag${entryEdition ? ` lb-tag-${entryEdition}` : ''}`}>
+                            {tagText}
+                          </span>
+                        )}
+                        {entry.flow === 'dynamic' && (
+                          <span className="lb-tag lb-tag-dyn">DYN</span>
+                        )}
+                      </span>
+                      <strong>{entry.score.toLocaleString()}</strong>
+                    </li>
+                  );
+                })}
               </ol>
             )}
           </section>
@@ -1097,7 +1576,10 @@ export default function Game() {
 
             <div className="result-score-row">
               <div className="result-score-block">
-                <p className="result-caption">FINAL SCORE · {activeTheme.shortName}</p>
+                <p className="result-caption">
+                  FINAL SCORE · {activeTheme.shortName} · {DIFFICULTIES[difficultyId].label}
+                  {flowMode === 'dynamic' ? ' · DYNAMIC' : ''}
+                </p>
                 <div className="result-score">{hud.score.toLocaleString()}</div>
               </div>
               <div className="result-pro">
@@ -1113,6 +1595,44 @@ export default function Game() {
               </div>
             </div>
 
+            {earnedBadgesOrdered.length > 0 && (
+              <div
+                className={`result-badges-strip ${newlyUnlockedIds.length > 0 ? 'result-badges-new' : 'result-badges-earned'}`}
+                aria-label={newlyUnlockedIds.length > 0 ? 'Newly unlocked and earned badges' : 'Earned badges'}
+              >
+                <div className="result-badges-head">
+                  <span className="result-badges-label">
+                    {newlyUnlockedIds.length > 0
+                      ? `BADGES · +${newlyUnlockedIds.length} NEW THIS RUN`
+                      : 'EARNED BADGES'}
+                  </span>
+                  <span className="result-badges-count">{unlockedBadgeCount}/{ACHIEVEMENTS.length} EARNED</span>
+                </div>
+                <div className="result-badges-chips">
+                  {earnedBadgesOrdered.map((badge) => {
+                    const isNew = newlyUnlockedIds.includes(badge.id);
+                    const earnedNow = runEarnedIds.includes(badge.id);
+                    return (
+                      <span
+                        key={badge.id}
+                        className={`result-badge-chip${isNew ? ' is-new' : earnedNow ? ' is-earned-run is-existing' : ' is-existing'}`}
+                        title={badge.description}
+                      >
+                        <span className="badge-icon">{badge.icon}</span>
+                        <span className="result-badge-meta">
+                          <span className="result-badge-title-row">
+                            <strong>{badge.name}</strong>
+                            {isNew && <span className="badge-new-pill">NEW</span>}
+                          </span>
+                          {isNew && <small>{badge.description}</small>}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="result-stats">
               <div className="result-stat-cell stat-highlight">
                 <span>ACCURACY</span>
@@ -1121,6 +1641,7 @@ export default function Game() {
               <div className="result-stat-cell">
                 <span>AVG TIMING</span>
                 <strong>{avgTimingLabel}</strong>
+                {avgBiasLabel && <small className="result-stat-sub">{avgBiasLabel}</small>}
               </div>
               <div className="result-stat-cell">
                 <span>BEST COMBO</span>
@@ -1200,15 +1721,27 @@ export default function Game() {
                   <p className="leaderboard-empty">NO SCORES YET</p>
                 ) : (
                   <ol className="leaderboard-list">
-                    {leaderboard.map((entry, index) => (
-                      <li key={`${entry.initials}-${entry.score}-${index}`}>
-                        <span>
-                          <span className="lb-rank">{String(index + 1).padStart(2, '0')}</span>
-                          <span className="lb-name">{entry.initials}</span>
-                        </span>
-                        <strong>{entry.score.toLocaleString()}</strong>
-                      </li>
-                    ))}
+                    {leaderboard.map((entry, index) => {
+                      const tagText = formatLeaderboardTag(entry);
+                      const entryEdition = getEntryEdition(entry);
+                      return (
+                        <li key={`${entry.initials}-${entry.score}-${index}`}>
+                          <span className="lb-entry-left">
+                            <span className="lb-rank">{String(index + 1).padStart(2, '0')}</span>
+                            <span className="lb-name">{entry.initials}</span>
+                            {tagText && (
+                              <span className={`lb-tag${entryEdition ? ` lb-tag-${entryEdition}` : ''}`}>
+                                {tagText}
+                              </span>
+                            )}
+                            {entry.flow === 'dynamic' && (
+                              <span className="lb-tag lb-tag-dyn">DYN</span>
+                            )}
+                          </span>
+                          <strong>{entry.score.toLocaleString()}</strong>
+                        </li>
+                      );
+                    })}
                   </ol>
                 )}
               </section>
