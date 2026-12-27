@@ -59,4 +59,8 @@ export interface GameSnapshot {
   absTimingSumMs: number;
   timingCount: number;
   isClutch: boolean;
+  burstEnergy: number;
+  burstReady: boolean;
+  burstActive: boolean;
+  burstTimeLeft: number;
 }

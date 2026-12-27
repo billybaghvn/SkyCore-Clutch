@@ -2563,4 +2563,138 @@ export class AudioEngine {
       disconnectChain();
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Manual Overdrive Burst (5s Hyper-Sync) SFX — routed through sfxGain.
+  // ---------------------------------------------------------------------------
+
+  /** Crisp 3-layer activation pulse (~320ms) designed to cut cleanly through 148 BPM music. */
+  public playBurstActivate(): void {
+    if (!this.ctx || !this.sfxGain) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const dur = 0.32;
+
+    const out = ctx.createGain();
+    out.gain.setValueAtTime(0.0001, now);
+    out.gain.linearRampToValueAtTime(0.62, now + 0.008);
+    out.gain.setValueAtTime(0.56, now + 0.14);
+    out.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    out.connect(this.sfxGain);
+
+    // Layer (a): Short punch transient at attack (sub-punch drop + crisp body snap)
+    const punch = ctx.createOscillator();
+    const punchGain = ctx.createGain();
+    punch.type = 'sine';
+    punch.frequency.setValueAtTime(280, now);
+    punch.frequency.exponentialRampToValueAtTime(72, now + 0.075);
+    punchGain.gain.setValueAtTime(0.0001, now);
+    punchGain.gain.linearRampToValueAtTime(0.85, now + 0.004);
+    punchGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.09);
+    punch.connect(punchGain);
+    punchGain.connect(out);
+    punch.start(now);
+    punch.stop(now + 0.1);
+
+    // Layer (b): Rising bright sweep (440 Hz -> 2200 Hz)
+    const sweepFilter = ctx.createBiquadFilter();
+    sweepFilter.type = 'bandpass';
+    sweepFilter.Q.value = 1.4;
+    sweepFilter.frequency.setValueAtTime(680, now);
+    sweepFilter.frequency.exponentialRampToValueAtTime(3200, now + dur * 0.78);
+    sweepFilter.connect(out);
+
+    const sweep = ctx.createOscillator();
+    const sweepGain = ctx.createGain();
+    sweep.type = 'sawtooth';
+    sweep.frequency.setValueAtTime(440, now);
+    sweep.frequency.exponentialRampToValueAtTime(2200, now + dur * 0.72);
+    sweepGain.gain.setValueAtTime(0.0001, now);
+    sweepGain.gain.linearRampToValueAtTime(0.62, now + 0.014);
+    sweepGain.gain.exponentialRampToValueAtTime(0.0008, now + dur * 0.92);
+    sweep.connect(sweepGain);
+    sweepGain.connect(sweepFilter);
+    sweep.start(now);
+    sweep.stop(now + dur + 0.02);
+
+    // Layer (c): Bright harmonic chime/chord in the 2.2-3.8 kHz presence band
+    const chimeFreqs = [2200, 2637.02, 3520];
+    let lastOsc: OscillatorNode = sweep;
+    chimeFreqs.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = idx === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, now + 0.015);
+      gain.gain.setValueAtTime(0.0001, now + 0.015);
+      gain.gain.linearRampToValueAtTime(0.42 / (idx * 0.5 + 1), now + 0.026);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+      osc.connect(gain);
+      gain.connect(out);
+      osc.start(now + 0.015);
+      osc.stop(now + dur + 0.02);
+      lastOsc = osc;
+    });
+
+    lastOsc.onended = () => {
+      try {
+        punchGain.disconnect();
+        sweepFilter.disconnect();
+        sweepGain.disconnect();
+        out.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    };
+  }
+
+  /** Clear mid-high settle tone (~180ms) marking the end of 5s Hyper-Sync. */
+  public playBurstEnd(): void {
+    if (!this.ctx || !this.sfxGain) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const dur = 0.18;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(3400, now);
+    filter.frequency.exponentialRampToValueAtTime(920, now + dur);
+    filter.connect(this.sfxGain);
+
+    const out = ctx.createGain();
+    out.gain.setValueAtTime(0.0001, now);
+    out.gain.linearRampToValueAtTime(0.44, now + 0.008);
+    out.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    out.connect(filter);
+
+    // Mid-high primary drop + octave shimmer for crisp readability
+    const primary = ctx.createOscillator();
+    primary.type = 'triangle';
+    primary.frequency.setValueAtTime(980, now);
+    primary.frequency.exponentialRampToValueAtTime(360, now + dur);
+    primary.connect(out);
+
+    const overtone = ctx.createOscillator();
+    const overtoneGain = ctx.createGain();
+    overtone.type = 'sine';
+    overtone.frequency.setValueAtTime(1960, now);
+    overtone.frequency.exponentialRampToValueAtTime(740, now + dur * 0.85);
+    overtoneGain.gain.value = 0.42;
+    overtone.connect(overtoneGain);
+    overtoneGain.connect(out);
+
+    primary.start(now);
+    overtone.start(now);
+    primary.stop(now + dur + 0.02);
+    overtone.stop(now + dur + 0.02);
+
+    primary.onended = () => {
+      try {
+        overtoneGain.disconnect();
+        out.disconnect();
+        filter.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    };
+  }
 }

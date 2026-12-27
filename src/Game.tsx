@@ -70,6 +70,10 @@ const INITIAL_SNAPSHOT: GameSnapshot = {
   absTimingSumMs: 0,
   timingCount: 0,
   isClutch: false,
+  burstEnergy: 0,
+  burstReady: false,
+  burstActive: false,
+  burstTimeLeft: 0,
 };
 
 interface LeaderboardEntry {
@@ -119,6 +123,20 @@ const CLUTCH_START_SEC = 45;
 const RESUME_COUNTDOWN_SEC = 1.2;
 const RESUME_LABELS = ['3', '2', '1'];
 const ATTRACT_IDLE_MS = 25000;
+
+const BURST_MAX_ENERGY = 100;
+const BURST_DURATION_SEC = 5.0;
+const BURST_PERFECT_BONUS_MS = 15;
+const BURST_GAIN_PERFECT = 6;
+const BURST_GAIN_GOOD = 3;
+const BURST_GAIN_HOLD_COMPLETE = 8;
+const BURST_LOSS_MISS = 10;
+
+function adjustBurstEnergy(snapshot: GameSnapshot, delta: number): void {
+  if (snapshot.burstActive) return;
+  snapshot.burstEnergy = Math.max(0, Math.min(BURST_MAX_ENERGY, snapshot.burstEnergy + delta));
+  snapshot.burstReady = snapshot.burstEnergy >= BURST_MAX_ENERGY;
+}
 
 function computeDisplayTimeLeft(trackTime: number, beatDuration: number): number {
   const countdownHoldSec = beatDuration * 3;
@@ -272,6 +290,11 @@ export default function Game() {
   const activeHoldRef = useRef<{ note: PulseNote; source: string; down: boolean } | null>(null);
   const attractHoldRef = useRef<PulseNote | null>(null);
 
+  // Manual Overdrive Burst (5s Hyper-Sync) end timestamp anchored to gameplay trackTime.
+  const burstEndTrackTimeRef = useRef<number | null>(null);
+  const attractBurstEnergyRef = useRef(0);
+  const attractBurstEndTimeRef = useRef<number | null>(null);
+
   // IDLE Booth Attract Mode state (purely visual AI demo, zero score/audio side effects).
   const idleSinceRef = useRef(0);
   const idlePointerAnchorRef = useRef<{ x: number; y: number } | null>(null);
@@ -324,6 +347,8 @@ export default function Game() {
     attractModeRef.current = false;
     attractNotesRef.current = [];
     attractHoldRef.current = null;
+    attractBurstEnergyRef.current = 0;
+    attractBurstEndTimeRef.current = null;
     attractComboRef.current = 0;
     particlesRef.current = [];
     feedbackRef.current = null;
@@ -524,22 +549,38 @@ export default function Game() {
     }
   }, []);
 
+  const triggerBurst = useCallback(() => {
+    const snapshot = stateRef.current;
+    if (snapshot.phase !== 'PLAYING' || !snapshot.burstReady || snapshot.burstActive) return;
+    const trackTime = Math.max(0, audio.getTrackTime());
+    burstEndTrackTimeRef.current = trackTime + BURST_DURATION_SEC;
+    snapshot.burstActive = true;
+    snapshot.burstReady = false;
+    snapshot.burstEnergy = BURST_MAX_ENERGY;
+    snapshot.burstTimeLeft = BURST_DURATION_SEC;
+    audio.playBurstActivate();
+    setHud({ ...snapshot });
+  }, [audio]);
+
   const triggerParry = useCallback((source = 'key') => {
     if (stateRef.current.phase !== 'PLAYING') return;
     // A hold is in progress: extra presses must not consume other notes (none exist inside a hold window).
     if (activeHoldRef.current) return;
     const trackTime = Math.max(0, audio.getTrackTime());
     const judgedTime = trackTime - calibrationRef.current / 1000;
-    const result = evaluateParry(notesRef.current, judgedTime);
+    const snapshot = stateRef.current;
+    const perfectBonusMs = snapshot.burstActive ? BURST_PERFECT_BONUS_MS : 0;
+    const result = evaluateParry(notesRef.current, judgedTime, perfectBonusMs);
     if (!result) return;
 
     impactAngleRef.current = result.note.angle;
-    const snapshot = stateRef.current;
     const clutchMultiplier = result.note.hitTime >= CLUTCH_START_SEC ? 3 : 1;
+    const burstMultiplier = snapshot.burstActive ? 2 : 1;
 
     if (result.judgment === 'MISS') {
       snapshot.combo = 0;
       snapshot.missCount += 1;
+      adjustBurstEnergy(snapshot, -BURST_LOSS_MISS);
       shakeRef.current = 12;
       spawnParticles(result.note.angle, 'MISS');
     } else {
@@ -549,13 +590,21 @@ export default function Game() {
       const comboMultiplier = getComboMultiplier(snapshot.combo);
       const difficultyMultiplier = DIFFICULTIES[difficultyRef.current].scoreMultiplier;
       snapshot.maxCombo = Math.max(snapshot.maxCombo, snapshot.combo);
-      snapshot.score += Math.round(result.baseScore * clutchMultiplier * comboMultiplier * difficultyMultiplier);
+      snapshot.score += Math.round(
+        result.baseScore * clutchMultiplier * burstMultiplier * comboMultiplier * difficultyMultiplier,
+      );
       snapshot.timingSumMs += result.signedDeltaMs;
       snapshot.absTimingSumMs += result.deltaMs;
       snapshot.timingCount += 1;
-      if (result.judgment === 'PERFECT') snapshot.perfectCount += 1;
-      else if (result.judgment === 'GREAT') snapshot.greatCount += 1;
-      else if (result.judgment === 'GOOD') snapshot.goodCount += 1;
+      if (result.judgment === 'PERFECT') {
+        snapshot.perfectCount += 1;
+        adjustBurstEnergy(snapshot, BURST_GAIN_PERFECT);
+      } else if (result.judgment === 'GREAT') {
+        snapshot.greatCount += 1;
+      } else if (result.judgment === 'GOOD') {
+        snapshot.goodCount += 1;
+        adjustBurstEnergy(snapshot, BURST_GAIN_GOOD);
+      }
 
       shakeRef.current = result.judgment === 'PERFECT' ? 7 : 3;
       spawnParticles(result.note.angle, result.judgment);
@@ -591,10 +640,12 @@ export default function Game() {
       snapshot.combo += 1;
       snapshot.maxCombo = Math.max(snapshot.maxCombo, snapshot.combo);
       const clutchMultiplier = note.hitTime >= CLUTCH_START_SEC ? 3 : 1;
+      const burstMultiplier = snapshot.burstActive ? 2 : 1;
       const difficultyMultiplier = DIFFICULTIES[difficultyRef.current].scoreMultiplier;
       snapshot.score += Math.round(
-        result.baseScore * clutchMultiplier * getComboMultiplier(snapshot.combo) * difficultyMultiplier,
+        result.baseScore * clutchMultiplier * burstMultiplier * getComboMultiplier(snapshot.combo) * difficultyMultiplier,
       );
+      adjustBurstEnergy(snapshot, BURST_GAIN_HOLD_COMPLETE);
       if (result.judgment === 'PERFECT') snapshot.perfectCount += 1;
       else snapshot.goodCount += 1;
       snapshot.lastJudgment = result.judgment;
@@ -608,6 +659,7 @@ export default function Game() {
       note.holdProgress = result.progress;
       snapshot.combo = 0;
       snapshot.missCount += 1;
+      adjustBurstEnergy(snapshot, -BURST_LOSS_MISS);
       snapshot.lastJudgment = 'MISS';
       feedbackRef.current = { judgment: 'MISS', time: judgedTime, x: 0, y: 0 };
       impactAngleRef.current = note.angle;
@@ -632,6 +684,7 @@ export default function Game() {
     setNewlyUnlockedIds([]);
     setRunEarnedIds([]);
     usedPauseRef.current = false;
+    burstEndTrackTimeRef.current = null;
     clearActiveHold();
     clearResultIdleTimer();
     resumeStartTsRef.current = null;
@@ -727,6 +780,7 @@ export default function Game() {
     updateBadgesOpen(false);
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
+    burstEndTrackTimeRef.current = null;
     clearActiveHold();
     sequencer.stop();
 
@@ -762,6 +816,19 @@ export default function Game() {
       void ensureIdleBgm(0.4);
     }
   }, [audio, ensureIdleBgm, muted, sequencer]);
+
+  // Always block browser context menu during active gameplay / resuming, anywhere on the document.
+  useEffect(() => {
+    const onContextMenu = (event: MouseEvent) => {
+      const phase = stateRef.current.phase;
+      if (phase === 'PLAYING' || phase === 'RESUMING') {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    document.addEventListener('contextmenu', onContextMenu, { capture: true });
+    return () => document.removeEventListener('contextmenu', onContextMenu, { capture: true });
+  }, []);
 
   // Auto-pause cleanly whenever the browser tab loses visibility during active gameplay.
   useEffect(() => {
@@ -827,6 +894,18 @@ export default function Game() {
       }
 
       if (
+        event.code === 'ShiftLeft' ||
+        event.code === 'ShiftRight' ||
+        (event.code === 'KeyE' && !inEditable)
+      ) {
+        if (stateRef.current.phase === 'PLAYING' && stateRef.current.burstReady) {
+          event.preventDefault();
+          triggerBurst();
+        }
+        return;
+      }
+
+      if (
         event.code !== 'Space' ||
         (event.target instanceof HTMLElement && event.target.closest('button, input, textarea, select, [contenteditable="true"]'))
       ) return;
@@ -840,7 +919,7 @@ export default function Game() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [beginResume, pauseGame, startGame, triggerParry, updateBadgesOpen]);
+  }, [beginResume, pauseGame, startGame, triggerBurst, triggerParry, updateBadgesOpen]);
 
   // Hold release handling: keyup / pointerup / pointercancel / window.blur / unmount.
   useEffect(() => {
@@ -1062,6 +1141,8 @@ export default function Game() {
             attractModeRef.current = true;
             attractStartTsRef.current = ts;
             attractComboRef.current = 0;
+            attractBurstEnergyRef.current = 0;
+            attractBurstEndTimeRef.current = null;
             attractNotesRef.current = generateBeatmap(activeBeatDuration, 'pro', flowRef.current);
             particlesRef.current = [];
             feedbackRef.current = null;
@@ -1079,6 +1160,8 @@ export default function Game() {
           if (isAttract && attractTime < 0.08 && attractNotesRef.current.every((note) => note.resolved)) {
             attractNotesRef.current = generateBeatmap(activeBeatDuration, 'pro', flowRef.current);
             attractComboRef.current = 0;
+            attractBurstEnergyRef.current = 0;
+            attractBurstEndTimeRef.current = null;
             const firstAttract = selectNextTargetNote(attractNotesRef.current);
             snapDronePointer(
               dronePointerRef.current,
@@ -1099,6 +1182,10 @@ export default function Game() {
             : trackTime;
 
           if (isAttract) {
+            if (attractBurstEndTimeRef.current !== null && attractTime >= attractBurstEndTimeRef.current) {
+              attractBurstEndTimeRef.current = null;
+              attractBurstEnergyRef.current = 0;
+            }
             const botHold = attractHoldRef.current;
             const nextAttract = botHold ? null : selectNextTargetNote(attractNotesRef.current);
             if (botHold) {
@@ -1112,6 +1199,15 @@ export default function Game() {
                   botHold.holdProgress = 1;
                   attractHoldRef.current = null;
                   attractComboRef.current += 1;
+                  if (attractBurstEndTimeRef.current === null) {
+                    attractBurstEnergyRef.current = Math.min(
+                      BURST_MAX_ENERGY,
+                      attractBurstEnergyRef.current + BURST_GAIN_HOLD_COMPLETE,
+                    );
+                    if (attractBurstEnergyRef.current >= BURST_MAX_ENERGY) {
+                      attractBurstEndTimeRef.current = attractTime + BURST_DURATION_SEC;
+                    }
+                  }
                   feedbackRef.current = { judgment: 'PERFECT', time: attractTime, x: 0, y: 0 };
                   spawnParticles(botHold.angle, 'PERFECT');
                 }
@@ -1141,6 +1237,15 @@ export default function Game() {
                 );
                 attractComboRef.current += 1;
                 const demoJudgment: Judgment = nextAttract.id % 5 === 0 ? 'GREAT' : 'PERFECT';
+                if (demoJudgment === 'PERFECT' && attractBurstEndTimeRef.current === null) {
+                  attractBurstEnergyRef.current = Math.min(
+                    BURST_MAX_ENERGY,
+                    attractBurstEnergyRef.current + BURST_GAIN_PERFECT,
+                  );
+                  if (attractBurstEnergyRef.current >= BURST_MAX_ENERGY) {
+                    attractBurstEndTimeRef.current = attractTime + BURST_DURATION_SEC;
+                  }
+                }
                 feedbackRef.current = { judgment: demoJudgment, time: attractTime, x: 0, y: 0 };
                 spawnParticles(nextAttract.angle, demoJudgment);
               }
@@ -1154,12 +1259,31 @@ export default function Game() {
             if (missed.length > 0) {
               snapshot.combo = 0;
               snapshot.missCount += missed.length;
+              adjustBurstEnergy(snapshot, -BURST_LOSS_MISS * missed.length);
               snapshot.lastJudgment = 'MISS';
               shakeRef.current = 9;
               impactAngleRef.current = missed[0].angle;
               for (const note of missed) spawnParticles(note.angle, 'MISS');
               feedbackRef.current = { judgment: 'MISS', time: judgedTime, x: 0, y: 0 };
               audio.playParrySfx('MISS', 0, themeRef.current, judgedTime, activeBeatDuration);
+            }
+
+            if (burstEndTrackTimeRef.current !== null) {
+              const remainingBurst = burstEndTrackTimeRef.current - trackTime;
+              if (remainingBurst <= 0) {
+                burstEndTrackTimeRef.current = null;
+                snapshot.burstActive = false;
+                snapshot.burstReady = false;
+                snapshot.burstEnergy = 0;
+                snapshot.burstTimeLeft = 0;
+                audio.playBurstEnd();
+              } else {
+                const clampedRemaining = Math.min(BURST_DURATION_SEC, remainingBurst);
+                snapshot.burstActive = true;
+                snapshot.burstReady = false;
+                snapshot.burstTimeLeft = clampedRemaining;
+                snapshot.burstEnergy = (clampedRemaining / BURST_DURATION_SEC) * BURST_MAX_ENERGY;
+              }
             }
 
             const heldNow = activeHoldRef.current;
@@ -1190,6 +1314,10 @@ export default function Game() {
               snapshot.phase = 'RESULT';
               snapshot.isClutch = false;
               snapshot.timeLeft = 0;
+              burstEndTrackTimeRef.current = null;
+              snapshot.burstActive = false;
+              snapshot.burstReady = false;
+              snapshot.burstTimeLeft = 0;
               lastActivityRef.current = performance.now();
               notesRef.current = [];
               clearActiveHold();
@@ -1348,8 +1476,17 @@ export default function Game() {
       className={`game-shell game-root theme-${themeId}${isGameplayCursorHidden ? ' hide-cursor' : ''}`}
       style={activeTheme.cssVars as CSSProperties}
       onPointerDown={(event) => {
+        if (event.button === 2) {
+          if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
+            event.preventDefault();
+            if (stateRef.current.phase === 'PLAYING') {
+              triggerBurst();
+            }
+          }
+          return;
+        }
         if (
-          !(event.target instanceof HTMLElement && event.target.closest('.top-controls, .pause-overlay')) &&
+          !(event.target instanceof HTMLElement && event.target.closest('.top-controls, .pause-overlay, .burst-touch-btn')) &&
           (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING')
         ) {
           event.preventDefault();
@@ -1360,9 +1497,8 @@ export default function Game() {
         }
       }}
       onContextMenu={(event) => {
-        if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
-          event.preventDefault();
-        }
+        event.preventDefault();
+        event.stopPropagation();
       }}
       onDragStart={(event) => {
         if (stateRef.current.phase === 'PLAYING' || stateRef.current.phase === 'RESUMING') {
@@ -1375,6 +1511,10 @@ export default function Game() {
         className="game-canvas"
         style={{ cursor: isGameplayCursorHidden ? 'none' : undefined }}
         aria-label="SkyCore Clutch rhythm game"
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }}
       />
       <div className="broadcast-texture" aria-hidden="true" />
 
@@ -1506,6 +1646,50 @@ export default function Game() {
             </div>
           </div>
         </header>
+      )}
+
+      {showActiveHud && (
+        <div
+          className={`hud-burst-bar${hud.burstActive ? ' is-active' : hud.burstReady ? ' is-ready' : ''}`}
+          aria-live="polite"
+        >
+          <div className="hud-burst-meta">
+            <span className="hud-burst-label">
+              {hud.burstActive
+                ? 'HYPER-SYNC ×2'
+                : hud.burstReady
+                  ? 'BURST READY · SHIFT / E / RMB'
+                  : 'OVERDRIVE BURST'}
+            </span>
+            <strong className="hud-burst-value">
+              {hud.burstActive
+                ? `${hud.burstTimeLeft.toFixed(1)}s`
+                : `${Math.round(hud.burstEnergy)}%`}
+            </strong>
+          </div>
+          <div className="hud-burst-track">
+            <div
+              className="hud-burst-fill"
+              style={{ width: `${Math.max(0, Math.min(100, hud.burstEnergy))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {hud.phase === 'PLAYING' && hud.burstReady && (
+        <button
+          type="button"
+          className="burst-touch-btn"
+          aria-label="Activate Overdrive Burst"
+          onPointerDown={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            triggerBurst();
+          }}
+        >
+          <span>BURST</span>
+          <small>×2 · 5s</small>
+        </button>
       )}
 
       {hud.phase === 'PAUSED' && (

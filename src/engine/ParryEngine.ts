@@ -19,7 +19,11 @@ export interface ParryResult {
  * note outside GOOD_WINDOW_MS as MISS (misses are resolved only when a note passes
  * the late miss threshold via `consumeMissedNotes`).
  */
-export function evaluateParry(notes: PulseNote[], trackTime: number): ParryResult | null {
+export function evaluateParry(
+  notes: PulseNote[],
+  trackTime: number,
+  perfectWindowBonusMs = 0,
+): ParryResult | null {
   let target: PulseNote | null = null;
   let absDelta = Infinity;
   let signedDelta = 0;
@@ -43,7 +47,7 @@ export function evaluateParry(notes: PulseNote[], trackTime: number): ParryResul
     target.holdState = 'holding';
     target.holdProgress = 0;
   }
-  if (absDelta <= PERFECT_WINDOW_MS) {
+  if (absDelta <= PERFECT_WINDOW_MS + perfectWindowBonusMs) {
     return { note: target, judgment: 'PERFECT', deltaMs: absDelta, signedDeltaMs: signedDelta, baseScore: 300 };
   }
   if (absDelta <= GREAT_WINDOW_MS) {
