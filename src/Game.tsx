@@ -38,7 +38,13 @@ import {
   saveStoredDifficulty,
   type DifficultyId,
 } from './engine/difficulty';
-import { consumeMissedNotes, evaluateParry } from './engine/ParryEngine';
+import {
+  consumeMissedNotes,
+  evaluateHoldRelease,
+  evaluateParry,
+  getHoldProgress,
+  isHoldAutoComplete,
+} from './engine/ParryEngine';
 import type { GameSnapshot, HitFeedback, Judgment, Particle, PulseNote } from './engine/type';
 import {
   readStoredTheme,
@@ -232,6 +238,10 @@ function getResultOutcome(score: number, proBenchmark: number) {
   };
 }
 
+function freezeHoldProgress(note: PulseNote, trackTime: number): void {
+  note.holdProgress = getHoldProgress(note, trackTime);
+}
+
 export default function Game() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [audio] = useState(() => new AudioEngine());
@@ -256,6 +266,11 @@ export default function Game() {
   const resumingCommitRef = useRef(false);
   const resultIdleTimerRef = useRef<number | null>(null);
   const usedPauseRef = useRef(false);
+
+  // Hold / Charge note input state machine. down tracks whether the input source that started the
+  // hold is still physically pressed (it can be released while PAUSED / RESUMING).
+  const activeHoldRef = useRef<{ note: PulseNote; source: string; down: boolean } | null>(null);
+  const attractHoldRef = useRef<PulseNote | null>(null);
 
   // IDLE Booth Attract Mode state (purely visual AI demo, zero score/audio side effects).
   const idleSinceRef = useRef(0);
@@ -308,6 +323,7 @@ export default function Game() {
     if (!attractModeRef.current) return;
     attractModeRef.current = false;
     attractNotesRef.current = [];
+    attractHoldRef.current = null;
     attractComboRef.current = 0;
     particlesRef.current = [];
     feedbackRef.current = null;
@@ -508,8 +524,10 @@ export default function Game() {
     }
   }, []);
 
-  const triggerParry = useCallback(() => {
+  const triggerParry = useCallback((source = 'key') => {
     if (stateRef.current.phase !== 'PLAYING') return;
+    // A hold is in progress: extra presses must not consume other notes (none exist inside a hold window).
+    if (activeHoldRef.current) return;
     const trackTime = Math.max(0, audio.getTrackTime());
     const judgedTime = trackTime - calibrationRef.current / 1000;
     const result = evaluateParry(notesRef.current, judgedTime);
@@ -547,8 +565,64 @@ export default function Game() {
     feedbackRef.current = { judgment: result.judgment, time: judgedTime, x: 0, y: 0 };
     const beatDuration = 60 / THEMES[themeRef.current].bpm;
     audio.playParrySfx(result.judgment, snapshot.combo, themeRef.current, judgedTime, beatDuration);
+
+    if (result.note.type === 'hold') {
+      activeHoldRef.current = { note: result.note, source, down: true };
+      const remainingSec = Math.max(0.05, (result.note.endTime ?? result.note.hitTime) - judgedTime);
+      audio.startHoldCharge(remainingSec, result.note.hitTime >= CLUTCH_START_SEC);
+    }
     setHud({ ...snapshot });
   }, [audio, spawnParticles]);
+
+  /** Settles the active hold: manual release, or auto-complete (held past endTime + grace). */
+  const endActiveHold = useCallback((judgedTime: number, mode: 'release' | 'auto') => {
+    const active = activeHoldRef.current;
+    if (!active) return;
+    activeHoldRef.current = null;
+    const note = active.note;
+    const snapshot = stateRef.current;
+    const result = mode === 'auto'
+      ? { outcome: 'perfect' as const, judgment: 'PERFECT' as const, baseScore: 200, remainingMs: 0, progress: 1 }
+      : evaluateHoldRelease(note, judgedTime);
+
+    if (result.judgment) {
+      note.holdState = 'completed';
+      note.holdProgress = 1;
+      snapshot.combo += 1;
+      snapshot.maxCombo = Math.max(snapshot.maxCombo, snapshot.combo);
+      const clutchMultiplier = note.hitTime >= CLUTCH_START_SEC ? 3 : 1;
+      const difficultyMultiplier = DIFFICULTIES[difficultyRef.current].scoreMultiplier;
+      snapshot.score += Math.round(
+        result.baseScore * clutchMultiplier * getComboMultiplier(snapshot.combo) * difficultyMultiplier,
+      );
+      if (result.judgment === 'PERFECT') snapshot.perfectCount += 1;
+      else snapshot.goodCount += 1;
+      snapshot.lastJudgment = result.judgment;
+      feedbackRef.current = { judgment: result.judgment, time: judgedTime, x: 0, y: 0 };
+      impactAngleRef.current = note.angle;
+      shakeRef.current = result.judgment === 'PERFECT' ? 6 : 3;
+      spawnParticles(note.angle, result.judgment);
+      audio.releaseHoldCharge(result.outcome);
+    } else {
+      note.holdState = 'broken';
+      note.holdProgress = result.progress;
+      snapshot.combo = 0;
+      snapshot.missCount += 1;
+      snapshot.lastJudgment = 'MISS';
+      feedbackRef.current = { judgment: 'MISS', time: judgedTime, x: 0, y: 0 };
+      impactAngleRef.current = note.angle;
+      shakeRef.current = 8;
+      spawnParticles(note.angle, 'MISS');
+      audio.releaseHoldCharge('early_release');
+    }
+    setHud({ ...snapshot });
+  }, [audio, spawnParticles]);
+
+  /** Drops any hold state and silences the charge synth (Reset / RESULT / menu / unmount). */
+  const clearActiveHold = useCallback(() => {
+    activeHoldRef.current = null;
+    audio.stopHoldChargeImmediate();
+  }, [audio]);
 
   const startGame = useCallback(async () => {
     if (startingRef.current) return;
@@ -558,6 +632,7 @@ export default function Game() {
     setNewlyUnlockedIds([]);
     setRunEarnedIds([]);
     usedPauseRef.current = false;
+    clearActiveHold();
     clearResultIdleTimer();
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
@@ -598,7 +673,7 @@ export default function Game() {
     } finally {
       startingRef.current = false;
     }
-  }, [audio, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
+  }, [audio, clearActiveHold, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
 
   const pauseGame = useCallback(() => {
     const phase = stateRef.current.phase;
@@ -607,6 +682,12 @@ export default function Game() {
     usedPauseRef.current = true;
     if (phase === 'PLAYING') {
       pausedTrackTimeRef.current = Math.max(0, audio.getTrackTime());
+      // Freeze an in-flight hold: keep its progress, kill the charge synth before the clock stops.
+      const heldNote = activeHoldRef.current?.note;
+      if (heldNote) {
+        freezeHoldProgress(heldNote, pausedTrackTimeRef.current - calibrationRef.current / 1000);
+      }
+      audio.stopHoldChargeImmediate();
       sequencer.pause();
       void audio.suspendGameplay();
     } else {
@@ -634,10 +715,11 @@ export default function Game() {
     if (startingRef.current) return;
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
+    clearActiveHold();
     sequencer.stop();
     await audio.abortGameplayAndResume();
     await startGame();
-  }, [audio, sequencer, startGame]);
+  }, [audio, clearActiveHold, sequencer, startGame]);
 
   const goToMainMenu = useCallback(async () => {
     clearResultIdleTimer();
@@ -645,6 +727,7 @@ export default function Game() {
     updateBadgesOpen(false);
     resumeStartTsRef.current = null;
     resumingCommitRef.current = false;
+    clearActiveHold();
     sequencer.stop();
 
     await audio.abortGameplayAndResume();
@@ -669,7 +752,7 @@ export default function Game() {
     } else {
       sequencer.switchIdleTheme(themeRef.current, 0.35);
     }
-  }, [audio, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
+  }, [audio, clearActiveHold, clearResultIdleTimer, exitAttractMode, sequencer, updateBadgesOpen]);
 
   const toggleMute = useCallback(() => {
     const nextMuted = !muted;
@@ -750,7 +833,7 @@ export default function Game() {
 
       event.preventDefault();
       if (stateRef.current.phase === 'PLAYING') {
-        triggerParry();
+        triggerParry('key');
       } else if (stateRef.current.phase === 'IDLE') {
         void startGame();
       }
@@ -758,6 +841,44 @@ export default function Game() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [beginResume, pauseGame, startGame, triggerParry, updateBadgesOpen]);
+
+  // Hold release handling: keyup / pointerup / pointercancel / window.blur / unmount.
+  useEffect(() => {
+    const releaseSource = (source: string) => {
+      const active = activeHoldRef.current;
+      if (!active || active.source !== source) return;
+      if (stateRef.current.phase === 'PLAYING') {
+        const judgedTime = Math.max(0, audio.getTrackTime()) - calibrationRef.current / 1000;
+        endActiveHold(judgedTime, 'release');
+      } else {
+        // Released while PAUSED / RESUMING: resolved softly on resume.
+        active.down = false;
+      }
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'Space') releaseSource('key');
+    };
+    const onPointerUp = (event: PointerEvent) => releaseSource('pointer:' + event.pointerId);
+    const onBlur = () => {
+      const active = activeHoldRef.current;
+      if (!active) return;
+      // Losing focus swallows the matching keyup/pointerup: pause safely and treat input as released.
+      if (stateRef.current.phase === 'PLAYING') pauseGame();
+      active.down = false;
+    };
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('blur', onBlur);
+      activeHoldRef.current = null;
+      audio.stopHoldChargeImmediate();
+    };
+  }, [audio, endActiveHold, pauseGame]);
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
@@ -892,7 +1013,13 @@ export default function Game() {
               resumingCommitRef.current = true;
               void audio.resumeGameplay().then(() => {
                 resumingCommitRef.current = false;
-                if (stateRef.current.phase !== 'RESUMING') return;
+                if (stateRef.current.phase !== 'RESUMING') {
+                  if (stateRef.current.phase === 'PAUSED') {
+                    sequencer.pause();
+                    void audio.suspendGameplay();
+                  }
+                  return;
+                }
                 resumeStartTsRef.current = null;
                 const resumedTarget = selectNextTargetNote(notesRef.current);
                 snapDronePointer(
@@ -902,6 +1029,19 @@ export default function Game() {
                 );
                 sequencer.resume();
                 stateRef.current = { ...stateRef.current, phase: 'PLAYING' };
+                const resumedHold = activeHoldRef.current;
+                if (resumedHold) {
+                  if (resumedHold.down) {
+                    // Still held: keep charging the remaining part of the hold.
+                    const resumeTime = pausedTrackTimeRef.current - calibrationRef.current / 1000;
+                    const remainingSec = Math.max(0.05, (resumedHold.note.endTime ?? resumeTime) - resumeTime);
+                    audio.startHoldCharge(remainingSec, resumedHold.note.hitTime >= CLUTCH_START_SEC);
+                  } else {
+                    // Released during pause: soft-close (no MISS, no combo break, no score).
+                    resumedHold.note.holdState = 'completed';
+                    activeHoldRef.current = null;
+                  }
+                }
                 setHud({ ...stateRef.current });
               });
             }
@@ -959,7 +1099,24 @@ export default function Game() {
             : trackTime;
 
           if (isAttract) {
-            const nextAttract = selectNextTargetNote(attractNotesRef.current);
+            const botHold = attractHoldRef.current;
+            const nextAttract = botHold ? null : selectNextTargetNote(attractNotesRef.current);
+            if (botHold) {
+              if (attractTime < botHold.hitTime - 0.1) {
+                // Demo loop wrapped around: drop the stale hold.
+                attractHoldRef.current = null;
+              } else {
+                botHold.holdProgress = getHoldProgress(botHold, attractTime);
+                if (attractTime >= (botHold.endTime ?? botHold.hitTime)) {
+                  botHold.holdState = 'completed';
+                  botHold.holdProgress = 1;
+                  attractHoldRef.current = null;
+                  attractComboRef.current += 1;
+                  feedbackRef.current = { judgment: 'PERFECT', time: attractTime, x: 0, y: 0 };
+                  spawnParticles(botHold.angle, 'PERFECT');
+                }
+              }
+            }
             if (nextAttract) {
               updateDronePointer(
                 dronePointerRef.current,
@@ -971,6 +1128,11 @@ export default function Game() {
 
               if (attractTime >= nextAttract.hitTime - 0.008) {
                 nextAttract.resolved = true;
+                if (nextAttract.type === 'hold') {
+                  nextAttract.holdState = 'holding';
+                  nextAttract.holdProgress = 0;
+                  attractHoldRef.current = nextAttract;
+                }
                 impactAngleRef.current = nextAttract.angle;
                 settleDronePointerAtAngle(
                   dronePointerRef.current,
@@ -1000,6 +1162,12 @@ export default function Game() {
               audio.playParrySfx('MISS', 0, themeRef.current, judgedTime, activeBeatDuration);
             }
 
+            const heldNow = activeHoldRef.current;
+            if (heldNow) {
+              heldNow.note.holdProgress = getHoldProgress(heldNow.note, judgedTime);
+              if (isHoldAutoComplete(heldNow.note, judgedTime)) endActiveHold(judgedTime, 'auto');
+            }
+
             const nextNote = selectNextTargetNote(notesRef.current);
             if (nextNote) {
               updateDronePointer(
@@ -1024,6 +1192,7 @@ export default function Game() {
               snapshot.timeLeft = 0;
               lastActivityRef.current = performance.now();
               notesRef.current = [];
+              clearActiveHold();
               setDocumentCursorHidden(false);
 
               // Deterministically evaluate & persist arcade achievements BEFORE rendering RESULT.
@@ -1139,7 +1308,7 @@ export default function Game() {
       cancelAnimationFrame(rafRef.current);
       sequencer.stop();
     };
-  }, [audio, clearResultIdleTimer, sequencer, spawnParticles]);
+  }, [audio, clearActiveHold, clearResultIdleTimer, endActiveHold, sequencer, spawnParticles]);
 
   const progressMaximum = Math.max(proTargetScore, hud.score, 1);
   const playerProgress = Math.min(hud.score / progressMaximum, 1);
@@ -1186,7 +1355,7 @@ export default function Game() {
           event.preventDefault();
           setDocumentCursorHidden(true);
           if (stateRef.current.phase === 'PLAYING') {
-            triggerParry();
+            triggerParry('pointer:' + event.pointerId);
           }
         }
       }}

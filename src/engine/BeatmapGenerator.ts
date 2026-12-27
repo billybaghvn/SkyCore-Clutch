@@ -109,15 +109,18 @@ export function generateBeatmap(
     ? generateDefaultBeatmap(beatDuration, difficulty)
     : generateOverclockBeatmap(beatDuration, difficulty);
   const baseNotes = enforceGlobalNoteSpacing(rawNotes, minGlobalGapSec);
+  // Hold notes exist ONLY in OVERCLOCK (non-default tempo). OVERDRIVE / WINTER stay 100% tap-only.
+  const holdGapSec = Math.max(minGlobalGapSec, DYNAMIC_MIN_GLOBAL_GAP_MS[difficulty] / 1000);
 
   if (flow === 'dynamic') {
     // Space notes to DYNAMIC thresholds before motif assignment so 4-note motifs flow cleanly,
     // then run the mandatory global post-validation pass at the very end of the DYNAMIC pipeline.
     const spacedNotes = enforceDynamicGlobalInvariant(baseNotes, difficulty, false);
     const dynamicNotes = applyDynamicFlow(spacedNotes, beatDuration, difficulty);
-    return enforceDynamicGlobalInvariant(dynamicNotes, difficulty);
+    const finalDynamic = enforceDynamicGlobalInvariant(dynamicNotes, difficulty);
+    return isDefaultTempo ? finalDynamic : applyOverclockHolds(finalDynamic, beatDuration, holdGapSec);
   }
-  return baseNotes;
+  return isDefaultTempo ? baseNotes : applyOverclockHolds(baseNotes, beatDuration, holdGapSec);
 }
 
 /**
@@ -167,6 +170,86 @@ function enforceDynamicGlobalInvariant(
   }
 
   return filtered;
+}
+
+/** Hold targets (seconds): spread over 0-20s, 20-44s and the 45-60s Clutch x3 section. */
+const OVERCLOCK_HOLD_TARGETS_SEC = [6, 12, 18, 24, 31, 38, 47, 51, 54.5];
+const HOLD_MAX_END_SEC = 59.2;
+const HOLD_MAX_DROPPED_NOTES = 3;
+
+/**
+ * Converts 6-10 on-beat OVERCLOCK notes into Hold notes (1 beat normally, 1.5 beats in Clutch).
+ * Invariant: no other note may land in (hitTime, endTime + minGlobalGap]; conflicting notes are
+ * dropped (candidates that would drop more than HOLD_MAX_DROPPED_NOTES are skipped).
+ * Pure & deterministic; never touches the tap notes outside the hold windows.
+ */
+function applyOverclockHolds(
+  notes: PulseNote[],
+  beatDuration: number,
+  minGlobalGapSec: number,
+): PulseNote[] {
+  let current = notes.map((note) => ({ ...note }));
+
+  for (const target of OVERCLOCK_HOLD_TARGETS_SEC) {
+    let best: { note: PulseNote; endTime: number; ms: number; drops: number } | null = null;
+    for (const note of current) {
+      if (note.type === 'hold' || Math.abs(note.hitTime - target) > 2.5) continue;
+      const beat = note.hitTime / beatDuration;
+      if (Math.abs(beat - Math.round(beat)) > 1e-3) continue;
+      const beats = note.hitTime >= CLUTCH_START - GAP_EPSILON_SEC ? 1.5 : 1;
+      const ms = Math.round(beatDuration * 1000 * beats);
+      const endTime = note.hitTime + ms / 1000;
+      if (endTime > HOLD_MAX_END_SEC) continue;
+      let drops = 0;
+      let blocked = false;
+      for (const other of current) {
+        if (other === note) continue;
+        const inWindow = other.hitTime > note.hitTime && other.hitTime <= endTime + minGlobalGapSec;
+        if (!inWindow) continue;
+        if (other.type === 'hold') blocked = true;
+        drops += 1;
+      }
+      // A candidate directly after an existing hold's window must also keep that gap.
+      for (const other of current) {
+        if (other.type === 'hold' && note.hitTime > other.hitTime && note.hitTime <= (other.endTime ?? 0) + minGlobalGapSec) {
+          blocked = true;
+        }
+      }
+      if (blocked || drops > HOLD_MAX_DROPPED_NOTES) continue;
+      if (
+        best === null ||
+        drops < best.drops ||
+        (drops === best.drops && Math.abs(note.hitTime - target) < Math.abs(best.note.hitTime - target))
+      ) {
+        best = { note, endTime, ms, drops };
+      }
+    }
+    if (!best) continue;
+    const chosen = best;
+    current = current
+      .filter(
+        (other) =>
+          other === chosen.note ||
+          !(other.hitTime > chosen.note.hitTime && other.hitTime <= chosen.endTime + minGlobalGapSec),
+      )
+      .map((other) =>
+        other === chosen.note
+          ? {
+              ...other,
+              type: 'hold' as const,
+              holdDurationMs: chosen.ms,
+              endTime: chosen.endTime,
+              holdState: 'idle' as const,
+              holdProgress: 0,
+              isDouble: false,
+            }
+          : other,
+      );
+  }
+
+  return current
+    .sort((a, b) => a.hitTime - b.hitTime)
+    .map((note, index) => ({ ...note, id: index + 1 }));
 }
 
 /**

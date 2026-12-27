@@ -875,6 +875,64 @@ export function renderFrame(
       .sort((a, b) => a.hitTime - b.hitTime || a.id - b.id)
       .forEach((n, i) => waitingRank.set(n.id, i + 1));
 
+    // Minimal hold tail: a lane-aligned bar behind the head, length proportional to holdDurationMs.
+    const drawHoldTail = (note: PulseNote, headRadius: number, color: string, alpha: number) => {
+      const durSec = (note.holdDurationMs ?? 0) / 1000;
+      const tailRadius = Math.min(
+        spawnRadius * 1.04,
+        headRadius + (laneTravel * durSec) / note.approachTime,
+      );
+      if (tailRadius <= headRadius) return;
+      const cosA = Math.cos(note.angle);
+      const sinA = Math.sin(note.angle);
+      const hx = cx + cosA * headRadius;
+      const hy = cy + sinA * headRadius;
+      const tx = cx + cosA * tailRadius;
+      const ty = cy + sinA * tailRadius;
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      if (isOverclock) {
+        // Thicker, brighter hold tail with thin crisp rim and rounded end-cap for 148 BPM readability.
+        ctx.globalAlpha = Math.min(1, alpha * 0.78);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+        ctx.lineWidth = 11.5;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 9;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        ctx.globalAlpha = Math.min(1, alpha + 0.16);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(tx, ty, 4.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else {
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
     for (const note of drawOrder) {
       const timeRemaining = note.hitTime - trackTime;
       const progress = 1 - timeRemaining / note.approachTime;
@@ -886,6 +944,12 @@ export function renderFrame(
       const ny = cy + Math.sin(note.angle) * radius;
       const noteColor = isClutchNote ? palette.noteClutch : palette.noteNormal;
       const inSweetSpot = Math.abs(timeRemaining) <= 0.055;
+      if (note.type === 'hold') {
+        const tailAlpha = isOverclock
+          ? (isNextTarget ? 0.88 : 0.56)
+          : (isNextTarget ? 0.7 : 0.35);
+        drawHoldTail(note, radius, noteColor, tailAlpha);
+      }
 
       ctx.save();
 
@@ -998,6 +1062,78 @@ export function renderFrame(
       ctx.shadowBlur = inSweetSpot ? 16 : 10;
       ctx.stroke();
       ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+  }
+
+  // Active hold: shrinking tail bar into the parry ring + thin progress ring around the core.
+  if (showNotes) {
+    for (const note of notes) {
+      if (note.type !== 'hold' || note.holdState !== 'holding') continue;
+      const endTime = note.endTime ?? note.hitTime;
+      const remaining = Math.max(0, endTime - trackTime);
+      const tailRadius = Math.min(spawnRadius, parryRadius + ((spawnRadius - parryRadius) * remaining) / note.approachTime);
+      const holdColor = note.hitTime >= 45 ? palette.noteClutch : palette.noteNormal;
+      const cosA = Math.cos(note.angle);
+      const sinA = Math.sin(note.angle);
+      const hx = cx + cosA * parryRadius;
+      const hy = cy + sinA * parryRadius;
+      const tx = cx + cosA * tailRadius;
+      const ty = cy + sinA * tailRadius;
+      ctx.save();
+      ctx.lineCap = 'round';
+      if (isOverclock) {
+        ctx.globalAlpha = 0.74;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+        ctx.lineWidth = 11.5;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+
+        ctx.globalAlpha = 0.95;
+        ctx.strokeStyle = holdColor;
+        ctx.lineWidth = 9;
+        ctx.shadowColor = holdColor;
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(tx, ty, 4.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = holdColor;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else {
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = holdColor;
+        ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+      }
+
+      const progress = Math.max(0, Math.min(1, note.holdProgress ?? 0));
+      const ringRadius = parryRadius * 0.62;
+      ctx.globalAlpha = 0.28;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringRadius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress);
+      ctx.stroke();
       ctx.restore();
     }
   }

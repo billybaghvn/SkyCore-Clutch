@@ -2333,4 +2333,234 @@ export class AudioEngine {
       thump.stop(now + 0.085);
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Hold / Charge notes: filter-sweep synth while held + bloom (or dull miss) on release.
+  // Everything routes through sfxGain (-> master), so SFX level and mute are respected.
+  // ---------------------------------------------------------------------------
+
+  private holdChain: {
+    oscs: OscillatorNode[];
+    sawLevel: GainNode;
+    filter: BiquadFilterNode;
+    gain: GainNode;
+  } | null = null;
+
+  /** Starts the held-note synth: lowpass sweep ~320 Hz -> 2400 Hz over durationSec. */
+  public startHoldCharge(durationSec: number, isClutch: boolean): void {
+    if (!this.ctx || !this.sfxGain) return;
+    this.stopHoldChargeImmediate();
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const dur = Math.max(0.05, durationSec);
+    const base = isClutch ? 110 : 98;
+    const peak = isClutch ? 0.2 : 0.16;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.value = 4.5;
+    filter.frequency.setValueAtTime(320, now);
+    filter.frequency.exponentialRampToValueAtTime(2400, now + dur);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.02);
+    gain.gain.linearRampToValueAtTime(peak * 1.25, now + dur);
+
+    const triangle = ctx.createOscillator();
+    triangle.type = 'triangle';
+    triangle.frequency.setValueAtTime(base, now);
+    triangle.frequency.exponentialRampToValueAtTime(base * 1.5, now + dur);
+    const saw = ctx.createOscillator();
+    saw.type = 'sawtooth';
+    saw.detune.value = 7;
+    saw.frequency.setValueAtTime(base * 2, now);
+    saw.frequency.exponentialRampToValueAtTime(base * 3, now + dur);
+    const sawLevel = ctx.createGain();
+    sawLevel.gain.value = 0.45;
+
+    triangle.connect(filter);
+    saw.connect(sawLevel);
+    sawLevel.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.sfxGain);
+
+    // Safety net: never leave an oscillator hanging if release is somehow never called.
+    const safetyStop = now + dur + 0.6;
+    triangle.start(now);
+    saw.start(now);
+    triangle.stop(safetyStop);
+    saw.stop(safetyStop);
+    const chain = { oscs: [triangle, saw], sawLevel, filter, gain };
+    saw.onended = () => {
+      for (const osc of chain.oscs) {
+        osc.onended = null;
+        try {
+          osc.disconnect();
+        } catch {
+          // Already disconnected.
+        }
+      }
+      for (const node of [chain.sawLevel, chain.filter, chain.gain]) {
+        try {
+          node.disconnect();
+        } catch {
+          // Already disconnected.
+        }
+      }
+      if (this.holdChain === chain) this.holdChain = null;
+    };
+    this.holdChain = chain;
+  }
+
+  /** Smooth ~20 ms fade-out of the held synth, then a bright bloom (hit) or dull dip (early release). */
+  public releaseHoldCharge(outcome: 'perfect' | 'good' | 'early_release'): void {
+    if (!this.ctx || !this.sfxGain) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const chain = this.holdChain;
+    if (chain) {
+      this.holdChain = null;
+      const param = chain.gain.gain;
+      const level = param.value;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(level, now);
+      param.linearRampToValueAtTime(0, now + 0.02);
+      for (const osc of chain.oscs) {
+        try {
+          osc.stop(now + 0.03);
+        } catch {
+          // Already stopped.
+        }
+      }
+    }
+
+    const sfxGain = this.sfxGain;
+    const at = now + 0.012;
+    if (outcome === 'early_release') {
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(150, at);
+      osc.frequency.exponentialRampToValueAtTime(62, at + 0.14);
+      filter.type = 'lowpass';
+      filter.frequency.value = 360;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.linearRampToValueAtTime(0.3, at + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.001, at + 0.15);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(sfxGain);
+      osc.onended = () => {
+        try {
+          gain.disconnect();
+        } catch {
+          // Already disconnected.
+        }
+      };
+      osc.start(at);
+      osc.stop(at + 0.16);
+      return;
+    }
+
+    // Bright harmonic chime: fundamental + 5th + octave, short exponential decay.
+    const root = outcome === 'perfect' ? 880 : 660;
+    const partials = [1, 1.5, 2];
+    const out = ctx.createGain();
+    out.gain.value = outcome === 'perfect' ? 0.2 : 0.15;
+    out.connect(sfxGain);
+    const decay = outcome === 'perfect' ? 0.26 : 0.19;
+    let last: OscillatorNode | null = null;
+    partials.forEach((ratio, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = i === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(root * ratio, at);
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.linearRampToValueAtTime(1 / (i + 1), at + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.001, at + decay);
+      osc.connect(gain);
+      gain.connect(out);
+      osc.start(at);
+      osc.stop(at + decay + 0.02);
+      last = osc;
+    });
+    if (last) {
+      (last as OscillatorNode).onended = () => {
+        try {
+          out.disconnect();
+        } catch {
+          // Already disconnected.
+        }
+      };
+    }
+  }
+
+  /** Ramps gain down (~12 ms when running) and cleanly disconnects all held-synth nodes. */
+  public stopHoldChargeImmediate(): void {
+    const chain = this.holdChain;
+    if (!chain) return;
+    this.holdChain = null;
+    const ctx = this.ctx;
+    const now = ctx ? ctx.currentTime : 0;
+    const isRunning = ctx?.state === 'running';
+    const fadeSec = isRunning ? 0.012 : 0;
+    const stopAt = now + fadeSec;
+
+    const disconnectChain = () => {
+      for (const osc of chain.oscs) {
+        osc.onended = null;
+        try {
+          osc.disconnect();
+        } catch {
+          // Already disconnected.
+        }
+      }
+      for (const node of [chain.sawLevel, chain.filter, chain.gain]) {
+        try {
+          node.disconnect();
+        } catch {
+          // Already disconnected.
+        }
+      }
+    };
+
+    try {
+      const param = chain.gain.gain;
+      const currentLevel = param.value;
+      param.cancelScheduledValues(now);
+      if (fadeSec > 0) {
+        param.setValueAtTime(currentLevel, now);
+        param.linearRampToValueAtTime(0, stopAt);
+      } else {
+        param.setValueAtTime(0, now);
+      }
+    } catch {
+      // Context may be closed.
+    }
+
+    if (fadeSec > 0) {
+      const lastOsc = chain.oscs[chain.oscs.length - 1];
+      if (lastOsc) {
+        lastOsc.onended = disconnectChain;
+      }
+      for (const osc of chain.oscs) {
+        try {
+          osc.stop(stopAt + 0.003);
+        } catch {
+          // Already stopped.
+        }
+      }
+    } else {
+      for (const osc of chain.oscs) {
+        try {
+          osc.stop(now);
+        } catch {
+          // Already stopped.
+        }
+      }
+      disconnectChain();
+    }
+  }
 }
