@@ -37,7 +37,32 @@ WebStorm's TypeScript inspections, Go-to-Declaration, Call Hierarchy, and safe c
 
 ## Human-in-the-Loop AI Workflow
 
-During the v2.0 Showstopper sprint, we paired **JetBrains WebStorm** with AI assistance (`Antigravity` / `Gemini`) to accelerate scoped vertical slices—Hold Note state transitions, `Hyper-Sync ×2` Burst multiplier math, `OVERCLOCK` 148 BPM beatmap invariants, and documentation audits—while keeping manual verification, Web Audio ear-testing, lint/typecheck gates, and final branch merges strictly inside WebStorm.
+During the v2.0 Showstopper sprint, we paired **JetBrains WebStorm** with AI assistance (`Antigravity` / `Gemini`)—using WebStorm as the deterministic command center where every AI-assisted change had to compile, lint cleanly, and pass runtime verification before staying in the repo.
+
+### Task Decomposition Before Prompting
+
+Before querying the AI, we manually decomposed **SkyCore Clutch** into isolated worker scopes with strict interfaces so no single prompt could cause cross-system drift:
+
+- **Audio DSP & Bus Graph (`src/audio/AudioEngine.ts`):** 100% procedural Web Audio API synthesizer, isolated sub-chains, stereo ping-pong delays, and dynamics processing.
+- **Dual-Tempo Lookahead Sequencer (`src/audio/BeatSequencer.ts`):** Separate timing loops for `128 BPM` (`OVERDRIVE` / `WINTER`), `148 BPM` breakbeat DnB (`OVERCLOCK`), and `88 BPM` (`IDLE`).
+- **Deterministic Gameplay & Timing (`src/engine/BeatmapGenerator.ts`, `src/engine/ParryEngine.ts`, `src/engine/difficulty.ts`, `src/engine/achievements.ts`):** Beatmap invariants, Hold Note state transitions, `Hyper-Sync ×2` Burst multiplier math, and badge unlocks.
+- **Theme-Tokenized Rendering & UI (`src/themes.ts`, `src/engine/CanvasRenderer.ts`, `src/Game.tsx`):** Three-edition visual palettes (`ThemeCanvasPalette`), 60fps Canvas glow layers, and HUD/pause state wiring.
+
+### Iterative Case Study: Catching the `OVERCLOCK` Pause-to-Menu Audio Crackle
+
+During **OVERCLOCK** (148 BPM liquid-cyber DnB) playtesting, pausing mid-track and returning to the main menu produced a sharp audio crackle/pop when audio resumed. Generic AI-suggested fixes only called `AudioContext.suspend()` or zeroed a master `GainNode`—missing an inherent Web Audio edge case where suspended `DelayNode` feedback loops and `DynamicsCompressorNode` buffers hold in-flight samples that flush the moment the context wakes back up.
+
+Using WebStorm's **Call Hierarchy** and **variable tracing** across `src/Game.tsx` and `src/audio/AudioEngine.ts`, we traced every active `AudioScheduledSourceNode`, `BiquadFilterNode`, and `GainNode` remaining live on the `OVERCLOCK` sub-chain (`overclockSubBus`, `overclockReeseFilter`, `overclockPadFilter`, `overclockLeadFilter`, `overclockDelaySend`). Once the root cause was isolated, we manually authored explicit physical teardown buses in `AudioEngine.ts`:
+
+- **`stopAllOverclockVoices(now)`** — clears `onended` handlers, hard-stops and disconnects every tracked node in `overclockActiveSources` and `overclockActiveNodes`.
+- **`teardownGameplayBus(now)`** — severs `oldChain.root` from `musicGain` *first* so zero residual tails escape, cancels scheduled automation on all gain and filter params (including the Overclock Reese/Pad/Lead filters), and disconnects every internal FX node.
+- **`teardownAllBuses(now)`** — wraps `teardownGameplayBus` and physically disconnects `sfxGain`, `musicGain`, `musicHighShelf`, `musicCompressor`, `masterGain`, and `masterLimiter` so no frozen buffer can ever flush on resume.
+
+## Lessons Learned
+
+1. **AI accelerates vertical slices; architecture keeps them safe.** Delegating well-scoped tasks (like Hold Note state transitions and beatmap invariants) saved significant sprint time, but only because strict TypeScript boundaries and worker scopes were locked down in WebStorm first.
+2. **Treat strict IDE validation as a non-negotiable gate.** Running **Oxlint** (`0 warnings, 0 errors` across 12 TS source files) alongside `tsc --noEmit` directly from WebStorm's `.run/` configurations caught hook violations, stale references, and type drift immediately after every AI-assisted edit.
+3. **Static checks can't hear your game.** Compiler-clean, lint-free Web Audio code can still pop, clip, or leak frozen delay tails under real state transitions—manual ear-testing during high-intensity `OVERCLOCK` pauses and transitions remained irreplaceable for shipping polish.
 
 ## Clean Ship Baseline
 
